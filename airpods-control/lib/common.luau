@@ -95,6 +95,26 @@ function M.primaryBattery(state)
 	return nil, false
 end
 
+-- PipeWire codec ids (api.bluez5.codec) -> short labels. Headset codecs carry
+-- their sample rate, since that is what makes them sound worse.
+M.CODEC_LABEL = {
+	sbc = "SBC",
+	sbc_xq = "SBC-XQ",
+	aac = "AAC",
+	aac_eld = "AAC-ELD",
+	cvsd = "CVSD · 8 kHz",
+	msbc = "mSBC · 16 kHz",
+	lc3_a127 = "LC3 · 24 kHz",
+	lc3_swb = "LC3-SWB · 32 kHz",
+}
+
+function M.codecLabel(codec)
+	if type(codec) ~= "string" or codec == "" then
+		return nil
+	end
+	return M.CODEC_LABEL[codec] or string.upper(codec)
+end
+
 function M.isConnected(state)
 	return type(state) == "table" and state.connected == true
 end
