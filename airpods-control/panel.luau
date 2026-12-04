@@ -302,6 +302,51 @@ local function audioSection()
 	return ui.column({ gap = 8 }, { sectionTitle("panel.audio"), card(rows) })
 end
 
+-- Bluetooth audio link (from PipeWire): high-quality A2DP or headset mode, and
+-- whether recording is allowed to switch the AirPods into headset mode.
+local function audioLinkSection()
+	local a = state.audio
+	if type(a) ~= "table" then
+		return nil
+	end
+	local titleKey, glyph = "link.off", "volume-off"
+	if a.profile == "a2dp" then
+		titleKey, glyph = "link.a2dp", "music"
+	elseif a.profile == "headset" then
+		titleKey, glyph = "link.headset", "headset"
+	end
+	local title = noctalia.tr(titleKey)
+	local codec = common.codecLabel(a.codec)
+	if codec ~= nil and (a.profile == "a2dp" or a.profile == "headset") then
+		title ..= " · " .. codec
+	end
+	local status = {
+		ui.label({ text = title, fontSize = 13, fontWeight = "semibold", color = "on_surface", maxLines = 1 }),
+	}
+	if type(a.mic) == "string" and a.mic ~= "" then
+		table.insert(status, ui.label({ text = noctalia.tr("link.mic", { name = a.mic }), fontSize = 11, color = "on_surface_variant", maxLines = 1 }))
+	end
+	local rows = {
+		ui.row({ align = "center", gap = 10 }, {
+			ui.glyph({ name = glyph, size = 18, color = a.profile == "a2dp" and "primary" or "on_surface_variant" }),
+			ui.column({ flexGrow = 1, gap = 1 }, status),
+		}),
+	}
+	if a.wireplumber == true then
+		table.insert(rows, ui.row({ key = "row-keep-quality", align = "center", gap = 12, tooltip = noctalia.tr("link.keep_quality_caption") }, {
+			ui.label({ text = noctalia.tr("link.keep_quality"), fontSize = 13, color = "on_surface", flexGrow = 1, maxLines = 1 }),
+			ui.toggle({
+				key = "toggle-keep-quality",
+				checked = a.keep_quality == true,
+				onChange = function(v)
+					common.send("audio", "keep_quality", v == "true" and "on" or "off")
+				end,
+			}),
+		}))
+	end
+	return ui.column({ gap = 8 }, { sectionTitle("panel.audio_link"), card(rows) })
+end
+
 local function accessibilitySection()
 	local rows = {}
 	if common.supports(state, "press_speed") then
@@ -412,8 +457,11 @@ function render()
 		if common.supports(state, "listening_mode") then
 			table.insert(body, listeningSection())
 		end
-		-- Not ipairs over a literal: a nil Audio section would hide Controls.
-		local audio, controls = audioSection(), controlsSection()
+		-- Not ipairs over a literal: a nil section would hide the ones after it.
+		local link, audio, controls = audioLinkSection(), audioSection(), controlsSection()
+		if link ~= nil then
+			table.insert(body, link)
+		end
 		if audio ~= nil then
 			table.insert(body, audio)
 		end
