@@ -20,6 +20,9 @@ Stdlib only. Two modes:
       audio keep_quality on|off
                              on: stay in high-quality A2DP when an app uses the
                              mic, and record from the default (built-in) mic
+      audio profile a2dp|headset
+                             switch now: a2dp = high-quality playback, no
+                             AirPods mic; headset = AirPods mic, voice quality
 
 The protocol is documented by the LibrePods project
 (https://github.com/librepods-org/librepods, docs/). Only the packet layouts are
@@ -287,6 +290,20 @@ def set_keep_quality(on: bool) -> None:
         raise RuntimeError(f"wpctl failed: {e}") from None
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout).strip() or "wpctl failed")
+
+
+def set_profile(address: str, kind: str) -> None:
+    objects = pw_dump()
+    if objects is None:
+        raise RuntimeError("Could not read PipeWire (is pw-dump installed?)")
+    device_id, index = profile_target(objects, address, kind)
+    try:
+        out = subprocess.run(["wpctl", "set-profile", str(device_id), str(index)],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"wpctl failed: {e}") from None
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout).strip() or "wpctl set-profile failed")
 
 
 def profile_target(objects: list, address: str, kind: str) -> tuple[int, int]:
@@ -828,8 +845,18 @@ class Daemon:
             if value not in ("on", "off"):
                 raise ValueError("keep_quality takes on/off")
             set_keep_quality(value == "on")
+            # With the switch off, WirePlumber no longer moves the AirPods back
+            # from headset mode by itself, so do it now.
+            if value == "on":
+                self.refresh_audio()
+            if value == "on" and self.audio and self.audio.get("profile") == "headset":
+                set_profile(self.session.dev["address"], "a2dp")
+        elif args[0] == "profile" and len(args) == 2:
+            if args[1] not in ("a2dp", "headset"):
+                raise ValueError("profile takes a2dp or headset")
+            set_profile(self.session.dev["address"], args[1])
         else:
-            raise ValueError("usage: audio [keep_quality on|off]")
+            raise ValueError("usage: audio [keep_quality on|off | profile a2dp|headset]")
         self.refresh_audio()
         return {"ok": True, "changed": True}
 
