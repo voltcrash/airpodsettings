@@ -197,6 +197,8 @@ end)
 --   noctalia msg plugin oltt/airpods-control:service all cycle
 --   noctalia msg plugin oltt/airpods-control:service all mode anc
 --   noctalia msg plugin oltt/airpods-control:service all set conversation_awareness on
+--   noctalia msg plugin oltt/airpods-control:service all audio keep_quality on
+--   noctalia msg plugin oltt/airpods-control:service all audio profile headset
 function onIpc(event, payload)
 	local args = { event }
 	if type(payload) == "string" and payload ~= "" then
@@ -204,7 +206,7 @@ function onIpc(event, payload)
 			table.insert(args, word)
 		end
 	end
-	if event == "cycle" or event == "mode" or event == "set" or event == "reconnect" then
+	if event == "cycle" or event == "mode" or event == "set" or event == "reconnect" or event == "audio" then
 		run(args, event == "cycle" or event == "mode")
 	elseif event == "toggle-panel" then
 		noctalia.togglePanel(common.PANEL_ID)
