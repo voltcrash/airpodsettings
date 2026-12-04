@@ -21,7 +21,7 @@ local commandErrorUntil = 0
 
 -- Ear auto-pause bookkeeping.
 local prevInEar = nil
-local pausedByUs = false
+local pausedPlayer = nil -- busName of the player we paused
 local inEarAtPause = 0
 
 local lowAlerted = false
@@ -59,6 +59,7 @@ local function handleEar(s)
 	local inEar = countInEar(s)
 	if inEar == nil or not s.connected then
 		prevInEar = nil
+		pausedPlayer = nil
 		return
 	end
 	if prevInEar ~= nil and noctalia.getConfig("pause_on_removal") ~= false then
@@ -66,12 +67,16 @@ local function handleEar(s)
 			local player = noctalia.mediaPlayer()
 			if player ~= nil and player.status == "Playing" then
 				media("pause")
-				pausedByUs = true
+				pausedPlayer = player.busName
 				inEarAtPause = prevInEar
 			end
-		elseif inEar > prevInEar and pausedByUs and inEar >= inEarAtPause then
-			media("play")
-			pausedByUs = false
+		elseif inEar > prevInEar and pausedPlayer ~= nil and inEar >= inEarAtPause then
+			-- Resume only the player we paused, and only if it is still paused.
+			local player = noctalia.mediaPlayer()
+			if player ~= nil and player.busName == pausedPlayer and player.status == "Paused" then
+				media("play")
+			end
+			pausedPlayer = nil
 		end
 	end
 	prevInEar = inEar
@@ -81,11 +86,15 @@ local function handleBattery(s)
 	if noctalia.getConfig("low_battery_alert") == false or not s.connected then
 		return
 	end
-	local level, charging = common.primaryBattery(s)
-	if level == nil then
-		return
+	-- Lowest discharging bud (or headset): a charging bud must not hide a draining one.
+	local level = nil
+	for _, name in ipairs({ "left", "right", "single" }) do
+		local p = common.pod(s, name)
+		if p ~= nil and p.charging ~= true and (level == nil or p.level < level) then
+			level = p.level
+		end
 	end
-	if charging or level >= LOW_BATTERY_RESET then
+	if level == nil or level >= LOW_BATTERY_RESET then
 		lowAlerted = false
 	elseif level <= LOW_BATTERY and not lowAlerted then
 		lowAlerted = true

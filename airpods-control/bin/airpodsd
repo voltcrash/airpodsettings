@@ -156,14 +156,15 @@ def find_airpods(prefer: str | None = None) -> tuple[dict | None, bool]:
             continue
         uuids = [u.lower() for u in (_dbus_val(dev.get("UUIDs")) or [])]
         modalias = (_dbus_val(dev.get("Modalias")) or "").lower()
-        if AAP_UUID not in uuids and f"v{APPLE_VENDOR}" not in modalias:
-            continue
         product = 0
         if "p" in modalias:
             try:
                 product = int(modalias.split("p", 1)[1][:4], 16)
             except ValueError:
                 product = 0
+        is_apple = f"v{APPLE_VENDOR}" in modalias
+        if AAP_UUID not in uuids and not (is_apple and product in PRODUCTS):
+            continue
         found.append({
             "address": _dbus_val(dev.get("Address")),
             "name": _dbus_val(dev.get("Alias")) or _dbus_val(dev.get("Name")) or "AirPods",
@@ -173,6 +174,7 @@ def find_airpods(prefer: str | None = None) -> tuple[dict | None, bool]:
         for d in found:
             if d["address"].lower() == prefer.lower():
                 return d, powered
+        return None, powered
     return (found[0] if found else None), powered
 
 
@@ -347,7 +349,7 @@ class Session:
             value = raw
             self.send_control(cid, bytes([extra.index(raw)]))
         elif kind == "mask":
-            modes = [m for m in raw.replace(",", " ").split() if m]
+            modes = list(dict.fromkeys(m for m in raw.replace(",", " ").split() if m))
             bad = [m for m in modes if m not in CYCLE_BITS]
             if bad or len(modes) < 2:
                 raise ValueError("listening_cycle takes at least two of: off anc transparency adaptive")
@@ -370,6 +372,8 @@ class Session:
         current = self.settings.get("listening_mode")
         order = ["off", "transparency", "adaptive", "anc"]
         cycle = self.settings.get("listening_cycle")
+        if not isinstance(cycle, list) or len(cycle) < 2:
+            cycle = self.remembered.get("listening_cycle")
         if not isinstance(cycle, list) or len(cycle) < 2:
             cycle = [m for m in order if m != "off"]
             if "adaptive_strength" not in self.reported:
@@ -496,6 +500,7 @@ class Daemon:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.bind(path)
         os.chmod(path, 0o600)
+        self.socket_ino = os.stat(path).st_ino
         s.listen(8)
         s.setblocking(False)
         return s
@@ -686,7 +691,9 @@ class Daemon:
         self.drop()
         try:
             self.server.close()
-            os.unlink(socket_path())
+            # A newer daemon may have taken the path over; leave its socket alone.
+            if os.stat(socket_path()).st_ino == self.socket_ino:
+                os.unlink(socket_path())
         except OSError:
             pass
 
