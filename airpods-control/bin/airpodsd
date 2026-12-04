@@ -273,7 +273,8 @@ def audio_link(objects: list, address: str) -> dict | None:
         # WirePlumber's autoswitch off = stay on A2DP when an app records.
         "keep_quality": autoswitch is False,
         "wireplumber": isinstance(autoswitch, bool),
-        "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []))
+        "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []
+                                                            if e.get("available") != "no"))
                             if k in ("a2dp", "headset")}),
     }
 
