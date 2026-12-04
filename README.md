@@ -79,8 +79,7 @@ voice quality. By default WirePlumber switches to headset mode as soon as any
 app records, so music and calls sound muffled.
 
 The panel's **Audio quality** card shows the current mode and codec, e.g.
-`High quality · AAC` or `Headset mode · LC3 · 24 kHz`, plus the mic apps
-record from.
+`High quality · AAC` or `Headset mode · LC3 · 24 kHz`, plus the default mic.
 
 - **Keep high quality with the mic on** turns off WirePlumber's
   `bluetooth.autoswitch-to-headset-profile` (saved with
@@ -89,7 +88,9 @@ record from.
   Bluetooth headset, not only the AirPods. Turning it off restores
   WirePlumber's switching.
 - **High quality / AirPods mic** switches the mode right away, for example
-  for a call on the AirPods mic. PipeWire picks the best codec both sides
+  for a call on the AirPods mic (the app may need the AirPods picked as its
+  input). With the switch above off, an app that records from the AirPods
+  still moves them to headset mode. PipeWire picks the best codec both sides
   support. PipeWire 1.6+ includes Apple's 24 kHz LC3 headset codec and uses
   it when the AirPods offer it, instead of 16 kHz mSBC.
 
