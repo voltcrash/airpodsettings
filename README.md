@@ -81,6 +81,12 @@ app records, so music and calls sound muffled.
 The panel's **Audio quality** card shows the current mode and codec, e.g.
 `High quality · AAC` or `Headset mode · LC3 · 24 kHz`, plus the default mic.
 
+While any app records, the bar shows a red mic next to the AirPods icon, and
+the card names the app and mic, e.g. "Helium is using MacBook Air J313
+Microphone". With high quality kept on, the music doesn't change when an app
+starts recording, so this is how you can tell the mic is live. It updates
+within about 3 seconds.
+
 - **Keep high quality with the mic on** turns off WirePlumber's
   `bluetooth.autoswitch-to-headset-profile` (saved with
   `wpctl settings --save`). The AirPods stay in A2DP, and apps record from
