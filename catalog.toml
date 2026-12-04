@@ -3,7 +3,7 @@
 [[plugin]]
 id = "oltt/airpods-control"
 name = "AirPods Control"
-version = "0.2.0"
+version = "0.3.0"
 updated_at = 1796406073
 added_at = 1796406073
 author = "oltt"

@@ -38,6 +38,10 @@ local function render()
 	if connected and noctalia.getConfig("show_mode") == true and mode ~= nil then
 		table.insert(children, ui.glyph({ name = common.modeGlyph(mode), opacity = 0.85 }))
 	end
+	local recording = connected and common.recording(state) or {}
+	if #recording > 0 then
+		table.insert(children, ui.glyph({ name = "microphone", color = "error" }))
+	end
 	if connected and noctalia.getConfig("show_battery") ~= false and level ~= nil then
 		table.insert(children, ui.label({ text = tostring(level) .. "%" }))
 	end
@@ -66,6 +70,9 @@ local function render()
 	batteryRow("battery.headphones", "single")
 	if mode ~= nil then
 		table.insert(rows, { key = noctalia.tr("panel.listening_mode"), value = common.modeLabel(mode) })
+	end
+	for _, entry in ipairs(recording) do
+		table.insert(rows, { key = noctalia.tr("link.recording_short"), value = common.recordingText(entry) })
 	end
 	local ca = common.setting(state, "conversation_awareness")
 	if ca ~= nil then

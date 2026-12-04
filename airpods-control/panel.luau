@@ -359,6 +359,12 @@ local function audioLinkSection()
 			ui.column({ flexGrow = 1, gap = 1 }, status),
 		}),
 	}
+	for _, entry in ipairs(common.recording(state)) do
+		table.insert(rows, ui.row({ gap = 8, align = "center", paddingV = 6, paddingH = 10, radius = 10, fill = "error/0.15" }, {
+			ui.glyph({ name = "microphone", size = 14, color = "error" }),
+			ui.label({ text = common.recordingText(entry), fontSize = 12, color = "error", flexGrow = 1, maxLines = 1 }),
+		}))
+	end
 	if a.wireplumber == true then
 		table.insert(rows, ui.row({ key = "row-keep-quality", align = "center", gap = 12, tooltip = noctalia.tr("link.keep_quality_caption") }, {
 			ui.label({ text = noctalia.tr("link.keep_quality"), fontSize = 13, color = "on_surface", flexGrow = 1, maxLines = 1 }),

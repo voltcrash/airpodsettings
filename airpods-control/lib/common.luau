@@ -115,6 +115,22 @@ function M.codecLabel(codec)
 	return M.CODEC_LABEL[codec] or string.upper(codec)
 end
 
+-- Apps recording from a mic right now (from the helper's PipeWire scan).
+function M.recording(state)
+	local audio = type(state) == "table" and state.audio or nil
+	if type(audio) ~= "table" or type(audio.recording) ~= "table" then
+		return {}
+	end
+	return audio.recording
+end
+
+function M.recordingText(entry)
+	if type(entry.mic) == "string" and entry.mic ~= "" then
+		return noctalia.tr("link.recording", { app = entry.app or "?", mic = entry.mic })
+	end
+	return noctalia.tr("link.recording_unknown_mic", { app = entry.app or "?" })
+end
+
 function M.isConnected(state)
 	return type(state) == "table" and state.connected == true
 end
