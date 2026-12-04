@@ -42,6 +42,18 @@
     "no_device": "Connect your AirPods from the Bluetooth menu. Settings appear here as soon as they connect.",
     "no_python": "This plugin needs python3 on PATH."
   },
+  "link": {
+    "a2dp": "High quality",
+    "a2dp_hint": "Stereo playback. Apps record from the mic below, not the AirPods.",
+    "headset": "Headset mode",
+    "headset_hint": "Uses the AirPods mic. Playback drops to mono voice quality.",
+    "keep_quality": "Keep high quality with the mic on",
+    "keep_quality_caption": "When an app records, stay in high quality and use your computer's mic instead of switching the AirPods to headset mode. Applies to every Bluetooth headset.",
+    "mic": "Mic: {name}",
+    "off": "No audio",
+    "use_a2dp": "High quality",
+    "use_headset": "AirPods mic"
+  },
   "mode": {
     "adaptive": "Adaptive",
     "anc": "Noise Cancellation",
@@ -70,9 +82,10 @@
     "accessibility": "ACCESSIBILITY",
     "assumed": "(Not reported by the AirPods; showing the last value set here.)",
     "audio": "AUDIO",
+    "audio_link": "AUDIO QUALITY",
+    "controls": "CONTROLS",
     "cycle_add": "Add to the press-and-hold cycle",
     "cycle_remove": "Remove from the press-and-hold cycle",
-    "controls": "CONTROLS",
     "listening_mode": "LISTENING MODE",
     "more": "MORE SETTINGS",
     "retry": "Reconnect",
