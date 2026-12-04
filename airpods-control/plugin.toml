@@ -89,3 +89,8 @@ max_height = 600
 placement = "attached"
 position = "auto"
 open_near_click = true
+
+# Control-center tile: shows the listening mode, click cycles it.
+[[shortcut]]
+id = "mode"
+entry = "shortcut.luau"
