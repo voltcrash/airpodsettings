@@ -17,6 +17,9 @@ Stdlib only. Two modes:
       settings               list the settings the connected device reported
       reconnect              drop and re-open the AAP connection
       audio                  print the Bluetooth audio link (profile, codec, mic)
+      audio keep_quality on|off
+                             on: stay in high-quality A2DP when an app uses the
+                             mic, and record from the default (built-in) mic
 
 The protocol is documented by the LibrePods project
 (https://github.com/librepods-org/librepods, docs/). Only the packet layouts are
@@ -270,6 +273,20 @@ def audio_link(objects: list, address: str) -> dict | None:
         "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []))
                             if k in ("a2dp", "headset")}),
     }
+
+
+def set_keep_quality(on: bool) -> None:
+    """Turn WirePlumber's switch to headset mode on recording off (on=True)
+    or back on. Saved, so it survives a restart; applies to every headset."""
+    try:
+        out = subprocess.run(
+            ["wpctl", "settings", "--save", AUTOSWITCH_KEY, "false" if on else "true"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"wpctl failed: {e}") from None
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout).strip() or "wpctl failed")
 
 
 def profile_target(objects: list, address: str, kind: str) -> tuple[int, int]:
@@ -777,6 +794,8 @@ class Daemon:
         if not s:
             return {"ok": False, "error": "No AirPods connected"}
         try:
+            if cmd == "audio":
+                return self.audio_command(args)
             if cmd == "mode":
                 if not args:
                     raise ValueError("usage: mode off|anc|transparency|adaptive")
@@ -797,6 +816,22 @@ class Daemon:
             self.drop(str(e))
             return {"ok": False, "error": f"Lost the AirPods connection: {e}"}
         return {"ok": False, "error": f"unknown command '{cmd}'"}
+
+    def audio_command(self, args: list[str]) -> dict:
+        if not args:
+            self.refresh_audio()
+            if self.audio is None:
+                raise RuntimeError("PipeWire has no audio device for the AirPods")
+            return {"ok": True, "audio": self.audio}
+        if args[0] == "keep_quality" and len(args) == 2:
+            value = args[1].lower()
+            if value not in ("on", "off"):
+                raise ValueError("keep_quality takes on/off")
+            set_keep_quality(value == "on")
+        else:
+            raise ValueError("usage: audio [keep_quality on|off]")
+        self.refresh_audio()
+        return {"ok": True, "changed": True}
 
     # Main loop -------------------------------------------------------------------
 
@@ -879,6 +914,8 @@ def client(cmd: str, args: list[str]) -> int:
         return 1
     if "state" in reply:
         print(json.dumps(reply["state"], indent=2, ensure_ascii=False))
+    elif "audio" in reply:
+        print(json.dumps(reply["audio"], indent=2, ensure_ascii=False))
     elif "settings" in reply:
         print(json.dumps(reply["settings"], indent=2, ensure_ascii=False))
     elif "mode" in reply:
