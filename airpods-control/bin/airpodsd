@@ -16,6 +16,13 @@ Stdlib only. Two modes:
       set <setting> <value>  e.g. set conversation_awareness on
       settings               list the settings the connected device reported
       reconnect              drop and re-open the AAP connection
+      audio                  print the Bluetooth audio link (profile, codec, mic)
+      audio keep_quality on|off
+                             on: stay in high-quality A2DP when an app uses the
+                             mic, and record from the default (built-in) mic
+      audio profile a2dp|headset
+                             switch now: a2dp = high-quality playback, no
+                             AirPods mic; headset = AirPods mic, voice quality
 
 The protocol is documented by the LibrePods project
 (https://github.com/librepods-org/librepods, docs/). Only the packet layouts are
@@ -50,8 +57,11 @@ OP_CONTROL = 0x09
 OP_METADATA = 0x1D
 OP_CONVERSATION = 0x4B
 
+AUTOSWITCH_KEY = "bluetooth.autoswitch-to-headset-profile"
+
 HEARTBEAT_S = 10
 DISCOVER_S = 4
+AUDIO_POLL_S = 3
 SCHEMA = 1
 
 MODE_NAMES = {1: "off", 2: "anc", 3: "transparency", 4: "adaptive"}
@@ -189,6 +199,131 @@ def find_airpods(prefer: str | None = None) -> tuple[dict | None, bool]:
                 return d, powered
         return None, powered
     return (found[0] if found else None), powered
+
+
+# ── PipeWire audio link ───────────────────────────────────────────────────────
+#
+# While an app records from a Bluetooth headset, WirePlumber switches it from
+# A2DP (stereo playback, no mic) to the HFP headset profile (mic, but mono
+# voice-band audio). That is the "audio quality dies when the mic is on" drop.
+
+
+def pw_dump() -> list | None:
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        objects = json.loads(out.stdout)
+    except ValueError:
+        return None
+    return objects if isinstance(objects, list) else None
+
+
+def _props(obj: dict) -> dict:
+    return ((obj.get("info") or {}).get("props")) or {}
+
+
+def _profile_kind(name: str) -> str:
+    if name.startswith("a2dp-sink"):
+        return "a2dp"
+    if name.startswith("headset-head-unit"):
+        return "headset"
+    if name == "off":
+        return "off"
+    return "other"
+
+
+def audio_link(objects: list, address: str) -> dict | None:
+    """The AirPods' PipeWire profile and codec, and the mic apps record from.
+    None when PipeWire has no device for this address."""
+    addr = address.lower()
+    device = None
+    codecs = {}
+    descriptions = {}
+    metadata = {}
+    for o in objects:
+        kind = o.get("type", "")
+        if kind == "PipeWire:Interface:Metadata":
+            name = (o.get("props") or {}).get("metadata.name")
+            metadata[name] = {m.get("key"): m.get("value")
+                              for m in o.get("metadata") or [] if m.get("subject") == 0}
+            continue
+        p = _props(o)
+        if kind == "PipeWire:Interface:Node" and p.get("node.name"):
+            descriptions[p["node.name"]] = p.get("node.description") or p.get("node.nick") or p["node.name"]
+        if str(p.get("api.bluez5.address", "")).lower() != addr:
+            continue
+        if kind == "PipeWire:Interface:Device":
+            device = o
+        elif kind == "PipeWire:Interface:Node" and p.get("api.bluez5.codec"):
+            codecs[p.get("media.class", "")] = p["api.bluez5.codec"]
+    if device is None:
+        return None
+    params = (device.get("info") or {}).get("params") or {}
+    current = (params.get("Profile") or [{}])[0].get("name", "")
+    default_source = (metadata.get("default") or {}).get("default.audio.source") or {}
+    autoswitch = (metadata.get("sm-settings") or {}).get(AUTOSWITCH_KEY)
+    return {
+        "profile": _profile_kind(current) if current else None,
+        "codec": codecs.get("Audio/Sink") or codecs.get("Audio/Source"),
+        "mic": descriptions.get(default_source.get("name", "")),
+        # WirePlumber's autoswitch off = stay on A2DP when an app records.
+        "keep_quality": autoswitch is False,
+        "wireplumber": isinstance(autoswitch, bool),
+        "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []
+                                                            if e.get("available") != "no"))
+                            if k in ("a2dp", "headset")}),
+    }
+
+
+def set_keep_quality(on: bool) -> None:
+    """Turn WirePlumber's switch to headset mode on recording off (on=True)
+    or back on. Saved, so it survives a restart; applies to every headset."""
+    try:
+        out = subprocess.run(
+            ["wpctl", "settings", "--save", AUTOSWITCH_KEY, "false" if on else "true"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"wpctl failed: {e}") from None
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout).strip() or "wpctl failed")
+
+
+def set_profile(address: str, kind: str) -> None:
+    objects = pw_dump()
+    if objects is None:
+        raise RuntimeError("Could not read PipeWire (is pw-dump installed?)")
+    device_id, index = profile_target(objects, address, kind)
+    try:
+        out = subprocess.run(["wpctl", "set-profile", str(device_id), str(index)],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"wpctl failed: {e}") from None
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout).strip() or "wpctl set-profile failed")
+
+
+def profile_target(objects: list, address: str, kind: str) -> tuple[int, int]:
+    """(device id, profile index) of the best profile of a kind. PipeWire
+    gives the bare name ("a2dp-sink", "headset-head-unit") to the best codec."""
+    addr = address.lower()
+    bare = {"a2dp": "a2dp-sink", "headset": "headset-head-unit"}[kind]
+    for o in objects:
+        if o.get("type") != "PipeWire:Interface:Device":
+            continue
+        if str(_props(o).get("api.bluez5.address", "")).lower() != addr:
+            continue
+        profiles = [e for e in ((o.get("info") or {}).get("params") or {}).get("EnumProfile") or []
+                    if _profile_kind(e.get("name", "")) == kind and e.get("available") != "no"]
+        profiles.sort(key=lambda e: (e.get("name") != bare, -int(e.get("priority") or 0)))
+        if profiles:
+            return int(o["id"]), int(profiles[0]["index"])
+        break
+    raise RuntimeError(f"The AirPods have no {kind} profile in PipeWire")
 
 
 # ── Device session ────────────────────────────────────────────────────────────
@@ -490,6 +625,8 @@ class Daemon:
         self.last_emit = ""
         self.last_emit_at = 0.0
         self.running = True
+        self.audio: dict | None = None
+        self.next_audio = 0.0
         self.server = self._listen()
         self.sel.register(self.server, selectors.EVENT_READ, ("server", None))
 
@@ -537,6 +674,7 @@ class Daemon:
         }
         if self.session:
             base.update(self.session.snapshot())
+            base["audio"] = self.audio
         else:
             base["connected"] = False
         return base
@@ -566,6 +704,7 @@ class Daemon:
                     pass
             self.session.close()
         self.session = None
+        self.audio = None
         if reason:
             log("disconnected:", reason)
         self.next_discover = time.monotonic() + 1.0
@@ -600,7 +739,19 @@ class Daemon:
         self.error = ""
         self.backoff = DISCOVER_S
         self.sel.register(session.sock, selectors.EVENT_READ, ("aap", None))
+        self.next_audio = 0
         log("connected to", dev["name"], dev["address"])
+
+    def refresh_audio(self) -> bool:
+        """Re-read the audio link. Returns True when it changed."""
+        self.next_audio = time.monotonic() + AUDIO_POLL_S
+        if not self.session:
+            return False
+        objects = pw_dump()
+        audio = audio_link(objects, self.session.dev["address"]) if objects is not None else None
+        changed = audio != self.audio
+        self.audio = audio
+        return changed
 
     def on_aap(self) -> None:
         s = self.session
@@ -661,6 +812,8 @@ class Daemon:
         if not s:
             return {"ok": False, "error": "No AirPods connected"}
         try:
+            if cmd == "audio":
+                return self.audio_command(args)
             if cmd == "mode":
                 if not args:
                     raise ValueError("usage: mode off|anc|transparency|adaptive")
@@ -682,6 +835,32 @@ class Daemon:
             return {"ok": False, "error": f"Lost the AirPods connection: {e}"}
         return {"ok": False, "error": f"unknown command '{cmd}'"}
 
+    def audio_command(self, args: list[str]) -> dict:
+        if not args:
+            changed = self.refresh_audio()
+            if self.audio is None:
+                raise RuntimeError("PipeWire has no audio device for the AirPods")
+            return {"ok": True, "audio": self.audio, "changed": changed}
+        if args[0] == "keep_quality" and len(args) == 2:
+            value = args[1].lower()
+            if value not in ("on", "off"):
+                raise ValueError("keep_quality takes on/off")
+            set_keep_quality(value == "on")
+            # With the switch off, WirePlumber no longer moves the AirPods back
+            # from headset mode by itself, so do it now.
+            if value == "on":
+                self.refresh_audio()
+            if value == "on" and self.audio and self.audio.get("profile") == "headset":
+                set_profile(self.session.dev["address"], "a2dp")
+        elif args[0] == "profile" and len(args) == 2:
+            if args[1] not in ("a2dp", "headset"):
+                raise ValueError("profile takes a2dp or headset")
+            set_profile(self.session.dev["address"], args[1])
+        else:
+            raise ValueError("usage: audio [keep_quality on|off | profile a2dp|headset]")
+        self.refresh_audio()
+        return {"ok": True, "changed": True}
+
     # Main loop -------------------------------------------------------------------
 
     def run(self) -> None:
@@ -691,12 +870,16 @@ class Daemon:
             if not self.session and now >= self.next_discover:
                 self.discover()
                 self.emit()
+            if self.session and now >= self.next_audio and self.refresh_audio():
+                self.emit()
             if now - self.last_emit_at >= HEARTBEAT_S:
                 self.emit(force=True)  # heartbeat: lets the shell notice a dead helper
             if os.getppid() == 1:
                 break
             timeout = HEARTBEAT_S
-            if not self.session:
+            if self.session:
+                timeout = max(0.2, min(HEARTBEAT_S, self.next_audio - time.monotonic()))
+            else:
                 timeout = max(0.2, min(HEARTBEAT_S, self.next_discover - time.monotonic()))
             for key, _ in self.sel.select(timeout):
                 kind = key.data[0]
@@ -759,6 +942,8 @@ def client(cmd: str, args: list[str]) -> int:
         return 1
     if "state" in reply:
         print(json.dumps(reply["state"], indent=2, ensure_ascii=False))
+    elif "audio" in reply:
+        print(json.dumps(reply["audio"], indent=2, ensure_ascii=False))
     elif "settings" in reply:
         print(json.dumps(reply["settings"], indent=2, ensure_ascii=False))
     elif "mode" in reply:

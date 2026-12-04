@@ -3,10 +3,11 @@
 Control AirPods from the Noctalia bar on Linux: battery, listening mode (Off,
 Transparency, Adaptive, Noise Cancellation), adaptive strength, Conversation
 Awareness, Personalized Volume, press-and-hold cycle, volume swipe, sleep
-detection, press speed and more.
+detection, press speed and more. It also keeps the AirPods in high-quality
+audio while an app uses the mic (see [Audio quality and the mic](#audio-quality-and-the-mic)).
 
 No build step, no root, no BlueZ config changes. Needs only `python3` and a
-running BlueZ.
+running BlueZ; the audio quality card also needs PipeWire with WirePlumber.
 
 ## How it works
 
@@ -48,6 +49,8 @@ noctalia msg plugin oltt/airpods-control:service all cycle
 noctalia msg plugin oltt/airpods-control:service all mode anc        # off|transparency|adaptive|anc
 noctalia msg plugin oltt/airpods-control:service all set conversation_awareness on
 noctalia msg plugin oltt/airpods-control:service all toggle-panel
+noctalia msg plugin oltt/airpods-control:service all audio keep_quality on
+noctalia msg plugin oltt/airpods-control:service all audio profile headset   # a2dp|headset
 ```
 
 - The helper is also a CLI while the plugin is running:
@@ -57,6 +60,9 @@ airpods-control/bin/airpodsd status
 airpods-control/bin/airpodsd mode transparency
 airpods-control/bin/airpodsd set adaptive_strength 70
 airpods-control/bin/airpodsd set listening_cycle transparency,adaptive,anc
+airpods-control/bin/airpodsd audio                      # profile, codec, mic
+airpods-control/bin/airpodsd audio keep_quality on
+airpods-control/bin/airpodsd audio profile a2dp
 ```
 
 Settings names: `listening_mode`, `adaptive_strength` (0-100),
@@ -64,6 +70,34 @@ Settings names: `listening_mode`, `adaptive_strength` (0-100),
 `listening_cycle`, `volume_swipe`, `volume_swipe_interval`, `press_speed`,
 `press_hold_duration`, `sleep_detection`, `ear_detection`, `in_case_tone`,
 `mic_mode`.
+
+## Audio quality and the mic
+
+Bluetooth headsets on Linux have two modes. A2DP plays high-quality stereo
+but has no mic. Headset mode (HFP) has the mic, but playback drops to mono
+voice quality. By default WirePlumber switches to headset mode as soon as any
+app records, so music and calls sound muffled.
+
+The panel's **Audio quality** card shows the current mode and codec, e.g.
+`High quality · AAC` or `Headset mode · LC3 · 24 kHz`, plus the default mic.
+
+- **Keep high quality with the mic on** turns off WirePlumber's
+  `bluetooth.autoswitch-to-headset-profile` (saved with
+  `wpctl settings --save`). The AirPods stay in A2DP, and apps record from
+  your default mic, such as the laptop's built-in one. This applies to every
+  Bluetooth headset, not only the AirPods. Turning it off restores
+  WirePlumber's switching.
+- **High quality / AirPods mic** switches the mode right away, for example
+  for a call on the AirPods mic (the app may need the AirPods picked as its
+  input). With the switch above off, an app that records from the AirPods
+  still moves them to headset mode. PipeWire picks the best codec both sides
+  support. PipeWire 1.6+ includes Apple's 24 kHz LC3 headset codec and uses
+  it when the AirPods offer it, instead of 16 kHz mSBC.
+
+macOS 26 can keep AirPods in 48 kHz stereo *with* the AirPods mic. It does
+that with an Apple-only extension of headset mode, which BlueZ and PipeWire
+don't implement. On Linux you choose between high-quality playback with
+another mic, and the AirPods mic at voice quality.
 
 ## Plugin settings
 
