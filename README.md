@@ -55,8 +55,8 @@ noctalia msg plugin oltt/airpods-control:service all toggle-panel
 ```sh
 airpods-control/bin/airpodsd status
 airpods-control/bin/airpodsd mode transparency
-airpodsd set adaptive_strength 70
-airpodsd set listening_cycle transparency,adaptive,anc
+airpods-control/bin/airpodsd set adaptive_strength 70
+airpods-control/bin/airpodsd set listening_cycle transparency,adaptive,anc
 ```
 
 Settings names: `listening_mode`, `adaptive_strength` (0-100),
