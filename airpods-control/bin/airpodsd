@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""airpodsd - talk to AirPods over Apple's accessory protocol (AAP) on Linux.
+
+Stdlib only. Two modes:
+
+  airpodsd daemon            Find the connected AirPods, open the AAP L2CAP
+                             channel (PSM 0x1001) and keep it open. Prints one
+                             JSON object per line on stdout whenever the state
+                             changes (and a heartbeat every few seconds), and
+                             accepts commands on a Unix socket.
+
+  airpodsd <command> ...     Client: send one command to the running daemon.
+      status                 print the current state as JSON
+      mode off|anc|transparency|adaptive
+      cycle                  next listening mode in the press-and-hold cycle
+      set <setting> <value>  e.g. set conversation_awareness on
+      settings               list the settings the connected device reported
+      reconnect              drop and re-open the AAP connection
+
+The protocol is documented by the LibrePods project
+(https://github.com/librepods-org/librepods, docs/). Only the packet layouts are
+used here; no LibrePods code is included.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import os
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+AAP_PSM = 0x1001
+AAP_UUID = "74ec2172-0bad-4d01-8f77-997b2be0722a"
+APPLE_VENDOR = "004c"
+
+PKT_HANDSHAKE = bytes.fromhex("00000400010002000000000000000000")
+PKT_FEATURES = bytes.fromhex("040004004d00d70000000000000000")
+PKT_NOTIFICATIONS = bytes.fromhex("040004000f00ffffffff")
+HDR = bytes.fromhex("04000400")
+
+OP_BATTERY = 0x04
+OP_EAR = 0x06
+OP_CONTROL = 0x09
+OP_METADATA = 0x1D
+OP_CONVERSATION = 0x4B
+
+HEARTBEAT_S = 10
+DISCOVER_S = 4
+SCHEMA = 1
+
+MODE_NAMES = {1: "off", 2: "anc", 3: "transparency", 4: "adaptive"}
+MODE_VALUES = {v: k for k, v in MODE_NAMES.items()}
+# Listening mode configs (0x1A) bitmask: which modes press-and-hold cycles.
+CYCLE_BITS = {"off": 0x01, "anc": 0x02, "transparency": 0x04, "adaptive": 0x08}
+
+# name -> (control id, kind, extra)
+#   bool: 0x01 on, 0x02 off      enum: value list      int: (min, max)
+SETTINGS = {
+    "listening_mode": (0x0D, "mode", None),
+    "adaptive_strength": (0x2E, "int", (0, 100)),
+    "conversation_awareness": (0x28, "bool", None),
+    "personalized_volume": (0x26, "bool", None),
+    "one_bud_anc": (0x1B, "bool", None),
+    "allow_off": (0x34, "bool", None),
+    "listening_cycle": (0x1A, "mask", None),
+    "volume_swipe": (0x25, "bool", None),
+    "volume_swipe_interval": (0x23, "enum", ["default", "longer", "longest"]),
+    "press_speed": (0x17, "enum", ["default", "slower", "slowest"]),
+    "press_hold_duration": (0x18, "enum", ["default", "shorter", "shortest"]),
+    "sleep_detection": (0x35, "bool", None),
+    "ear_detection": (0x0A, "bool", None),
+    "in_case_tone": (0x31, "bool", None),
+    "mic_mode": (0x01, "enum", ["automatic", "right", "left"]),
+}
+SETTING_BY_ID = {v[0]: k for k, v in SETTINGS.items()}
+# Settings the device accepts but does not always report back on connect. They
+# are offered anyway, with the last value we set (or Apple's default) marked as
+# assumed.
+ALWAYS_OFFERED = {"listening_cycle", "allow_off"}
+
+# Modalias product ids -> marketing names and traits.
+PRODUCTS = {
+    0x2002: ("AirPods", "buds"),
+    0x200F: ("AirPods (2nd gen)", "buds"),
+    0x2013: ("AirPods (3rd gen)", "buds"),
+    0x2019: ("AirPods 4", "buds"),
+    0x201B: ("AirPods 4 (ANC)", "buds-anc"),
+    0x200E: ("AirPods Pro", "pro"),
+    0x2014: ("AirPods Pro 2", "pro"),
+    0x2024: ("AirPods Pro 2 (USB-C)", "pro"),
+    0x2027: ("AirPods Pro 3", "pro"),
+    0x200A: ("AirPods Max", "max"),
+    0x201F: ("AirPods Max (USB-C)", "max"),
+}
+
+
+def log(*parts: object) -> None:
+    print("airpodsd:", *parts, file=sys.stderr, flush=True)
+
+
+def runtime_dir() -> str:
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/airpodsd-{os.getuid()}"
+    path = os.path.join(base, "noctalia-airpods")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def state_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    path = os.path.join(base, "noctalia-airpods")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def socket_path() -> str:
+    return os.path.join(runtime_dir(), "control.sock")
+
+
+def owner_path() -> str:
+    return os.path.join(runtime_dir(), "control.owner")
+
+
+def socket_lock():
+    """Held while a daemon replaces or removes the control socket, so a
+    takeover and an old daemon's cleanup never interleave."""
+    f = open(os.path.join(runtime_dir(), "control.lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+# ── BlueZ discovery ───────────────────────────────────────────────────────────
+
+
+def _dbus_val(v):
+    return v.get("data") if isinstance(v, dict) and "data" in v else v
+
+
+def find_airpods(prefer: str | None = None) -> tuple[dict | None, bool]:
+    """Return (device, adapter_powered). device has address/name/product."""
+    try:
+        out = subprocess.run(
+            ["busctl", "--system", "--json=short", "call", "org.bluez", "/",
+             "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, False
+    if out.returncode != 0:
+        return None, False
+    try:
+        objects = json.loads(out.stdout)["data"][0]
+    except (ValueError, KeyError, IndexError):
+        return None, False
+
+    powered = False
+    found = []
+    for path, ifaces in objects.items():
+        adapter = ifaces.get("org.bluez.Adapter1")
+        if adapter and _dbus_val(adapter.get("Powered")):
+            powered = True
+        dev = ifaces.get("org.bluez.Device1")
+        if not dev or not _dbus_val(dev.get("Connected")):
+            continue
+        uuids = [u.lower() for u in (_dbus_val(dev.get("UUIDs")) or [])]
+        modalias = (_dbus_val(dev.get("Modalias")) or "").lower()
+        product = 0
+        if "p" in modalias:
+            try:
+                product = int(modalias.split("p", 1)[1][:4], 16)
+            except ValueError:
+                product = 0
+        is_apple = f"v{APPLE_VENDOR}" in modalias
+        if AAP_UUID not in uuids and not (is_apple and product in PRODUCTS):
+            continue
+        found.append({
+            "address": _dbus_val(dev.get("Address")),
+            "name": _dbus_val(dev.get("Alias")) or _dbus_val(dev.get("Name")) or "AirPods",
+            "product": product,
+        })
+    if prefer:
+        for d in found:
+            if d["address"].lower() == prefer.lower():
+                return d, powered
+        return None, powered
+    return (found[0] if found else None), powered
+
+
+# ── Device session ────────────────────────────────────────────────────────────
+
+
+class Session:
+    def __init__(self, dev: dict):
+        self.dev = dev
+        self.sock: socket.socket | None = None
+        self.settings: dict[str, object] = {}
+        self.reported: set[str] = set()
+        self.battery: dict[str, dict] = {}
+        self.primary: str | None = None
+        self.ear = {"primary": None, "secondary": None}
+        self.meta: dict[str, str] = {}
+        self.speaking = False
+        self.remembered = load_remembered(dev["address"])
+
+    def open(self) -> None:
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        s.settimeout(6)
+        s.connect((self.dev["address"], AAP_PSM))
+        s.send(PKT_HANDSHAKE)
+        time.sleep(0.15)
+        s.send(PKT_FEATURES)
+        time.sleep(0.15)
+        s.send(PKT_NOTIFICATIONS)
+        s.setblocking(False)
+        self.sock = s
+
+    def close(self) -> None:
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    # Incoming ------------------------------------------------------------------
+
+    def handle(self, data: bytes) -> bool:
+        """Parse one packet. Returns True when visible state changed."""
+        if len(data) < 6 or data[:4] != HDR:
+            return False
+        op = data[4]
+        body = data[6:]
+        if op == OP_CONTROL and len(body) >= 2:
+            return self._control(body[0], body[1:5])
+        if op == OP_BATTERY and body:
+            return self._battery(body)
+        if op == OP_EAR and len(body) >= 2:
+            self.ear = {"primary": _ear(body[0]), "secondary": _ear(body[1])}
+            return True
+        if op == OP_METADATA:
+            return self._metadata(data[5:])
+        if op == OP_CONVERSATION and len(body) >= 4:
+            # 4B 00 02 00 01 <level>: 01/02 = speaking starts, 08/09 = stopped.
+            speaking = body[3] in (0x01, 0x02)
+            changed = speaking != self.speaking
+            self.speaking = speaking
+            return changed
+        return False
+
+    def _control(self, cid: int, val: bytes) -> bool:
+        name = SETTING_BY_ID.get(cid)
+        if not name:
+            return False
+        _, kind, extra = SETTINGS[name]
+        v = val[0]
+        if kind == "mode":
+            value = MODE_NAMES.get(v)
+        elif kind == "bool":
+            value = {1: True, 2: False}.get(v)
+        elif kind == "enum":
+            value = extra[v] if v < len(extra) else None
+        elif kind == "int":
+            value = int(v)
+        elif kind == "mask":
+            value = [m for m, bit in CYCLE_BITS.items() if v & bit]
+        else:
+            value = None
+        if value is None:
+            return False
+        self.reported.add(name)
+        changed = self.settings.get(name) != value
+        self.settings[name] = value
+        return changed
+
+    def _battery(self, body: bytes) -> bool:
+        count = body[0]
+        names = {0x01: "single", 0x02: "right", 0x04: "left", 0x08: "case"}
+        first_pod = None
+        out = {}
+        for i in range(count):
+            chunk = body[1 + i * 5: 6 + i * 5]
+            if len(chunk) < 5:
+                break
+            comp, _, level, status, _ = chunk
+            name = names.get(comp)
+            if not name:
+                continue
+            if first_pod is None and name in ("left", "right"):
+                first_pod = name
+            out[name] = {
+                "level": level if status != 0x04 else None,
+                "charging": status == 0x01,
+                "available": status != 0x04,
+            }
+        changed = out != self.battery
+        self.battery = out
+        if first_pod:
+            self.primary = first_pod
+        return changed
+
+    def _metadata(self, payload: bytes) -> bool:
+        # 0x1D: a 6-byte header, then null-terminated UTF-8 strings.
+        start = 6
+        if len(payload) <= start or payload[start] < 32:
+            start = 0
+            while start < len(payload) and not (32 <= payload[start] < 127):
+                start += 1
+        fields = payload[start:].split(b"\x00")
+        texts = [f.decode("utf-8", "replace").strip() for f in fields[:8]]
+        keys = ["name", "model", "manufacturer", "serial", "firmware", "firmware2", "software"]
+        self.meta = {k: t for k, t in zip(keys, texts) if t}
+        return True
+
+    # Outgoing ------------------------------------------------------------------
+
+    def send_control(self, cid: int, data: bytes) -> None:
+        if not self.sock:
+            raise RuntimeError("AirPods are not connected")
+        pkt = HDR + bytes([OP_CONTROL, 0x00, cid]) + data.ljust(4, b"\x00")[:4]
+        self.sock.send(pkt)
+
+    def set(self, name: str, raw: str) -> None:
+        if name not in SETTINGS:
+            raise ValueError(f"unknown setting '{name}'")
+        cid, kind, extra = SETTINGS[name]
+        raw = str(raw).strip().lower()
+        if kind == "mode":
+            if raw not in MODE_VALUES:
+                raise ValueError("mode must be off, anc, transparency or adaptive")
+            if raw == "off" and self.settings.get("allow_off") is not True:
+                # Off is only accepted once the "allow off" option is on.
+                self.send_control(SETTINGS["allow_off"][0], b"\x01")
+                self.settings["allow_off"] = True
+                self.remember("allow_off", True)
+            self.send_control(cid, bytes([MODE_VALUES[raw]]))
+            value = raw
+        elif kind == "bool":
+            if raw in ("1", "on", "true", "yes", "enable", "enabled"):
+                value = True
+            elif raw in ("0", "off", "false", "no", "disable", "disabled"):
+                value = False
+            else:
+                raise ValueError(f"{name} takes on/off")
+            self.send_control(cid, b"\x01" if value else b"\x02")
+        elif kind == "int":
+            lo, hi = extra
+            try:
+                value = max(lo, min(hi, int(float(raw))))
+            except ValueError:
+                raise ValueError(f"{name} takes a number {lo}-{hi}") from None
+            self.send_control(cid, bytes([value]))
+        elif kind == "enum":
+            if raw.isdigit() and int(raw) < len(extra):
+                raw = extra[int(raw)]
+            if raw not in extra:
+                raise ValueError(f"{name} takes one of: {', '.join(extra)}")
+            value = raw
+            self.send_control(cid, bytes([extra.index(raw)]))
+        elif kind == "mask":
+            modes = list(dict.fromkeys(m for m in raw.replace(",", " ").split() if m))
+            bad = [m for m in modes if m not in CYCLE_BITS]
+            if bad or len(modes) < 2:
+                raise ValueError("listening_cycle takes at least two of: off anc transparency adaptive")
+            mask = 0
+            for m in modes:
+                mask |= CYCLE_BITS[m]
+            if "off" in modes and self.settings.get("allow_off") is not True:
+                self.send_control(SETTINGS["allow_off"][0], b"\x01")
+                self.settings["allow_off"] = True
+                self.remember("allow_off", True)
+            self.send_control(cid, bytes([mask]))
+            value = [m for m in CYCLE_BITS if m in modes]
+        else:
+            raise ValueError(f"cannot set {name}")
+        self.settings[name] = value
+        if name in ALWAYS_OFFERED:
+            self.remember(name, value)
+
+    def cycle(self) -> str:
+        current = self.settings.get("listening_mode")
+        order = ["off", "transparency", "adaptive", "anc"]
+        cycle = self.settings.get("listening_cycle")
+        if not isinstance(cycle, list) or len(cycle) < 2:
+            cycle = self.remembered.get("listening_cycle")
+        if not isinstance(cycle, list) or len(cycle) < 2:
+            cycle = [m for m in order if m != "off"]
+            if "adaptive_strength" not in self.reported:
+                cycle = [m for m in cycle if m != "adaptive"]
+        modes = [m for m in order if m in cycle]
+        nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
+        self.set("listening_mode", nxt)
+        return nxt
+
+    def remember(self, key: str, value: object) -> None:
+        self.remembered[key] = value
+        save_remembered(self.dev["address"], self.remembered)
+
+    # Snapshot ------------------------------------------------------------------
+
+    def snapshot(self) -> dict:
+        product_name, family = PRODUCTS.get(self.dev.get("product") or 0, ("AirPods", "buds"))
+        supported = sorted(self.reported)
+        settings = dict(self.settings)
+        assumed = []
+        if "listening_mode" in self.reported:
+            for name in ALWAYS_OFFERED:
+                if name in self.reported:
+                    continue
+                if name not in supported:
+                    supported.append(name)
+                if name not in settings:
+                    if name in self.remembered:
+                        settings[name] = self.remembered[name]
+                    elif name == "allow_off":
+                        settings[name] = False
+                    else:
+                        settings[name] = [m for m in ("transparency", "adaptive", "anc")
+                                          if m != "adaptive" or "adaptive_strength" in self.reported]
+                    assumed.append(name)
+        secondary = None
+        if self.primary:
+            secondary = "left" if self.primary == "right" else "right"
+        ear = {}
+        if self.primary:
+            ear[self.primary] = self.ear["primary"]
+            ear[secondary] = self.ear["secondary"]
+        return {
+            "connected": self.sock is not None,
+            "address": self.dev["address"],
+            "name": self.meta.get("name") or self.dev.get("name") or "AirPods",
+            "product": product_name,
+            "family": family,
+            "model": self.meta.get("model", ""),
+            "firmware": self.meta.get("firmware", ""),
+            "serial": self.meta.get("serial", ""),
+            "battery": self.battery,
+            "ear": ear,
+            "speaking": self.speaking,
+            "settings": settings,
+            "supported": sorted(supported),
+            "assumed": sorted(assumed),
+        }
+
+
+def _ear(b: int) -> str | None:
+    return {0x00: "in", 0x01: "out", 0x02: "case"}.get(b)
+
+
+def _remembered_path(address: str) -> str:
+    return os.path.join(state_dir(), address.replace(":", "").lower() + ".json")
+
+
+def load_remembered(address: str) -> dict:
+    try:
+        with open(_remembered_path(address)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_remembered(address: str, data: dict) -> None:
+    try:
+        tmp = _remembered_path(address) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, _remembered_path(address))
+    except OSError as e:
+        log("could not save remembered settings:", e)
+
+
+# ── Daemon ────────────────────────────────────────────────────────────────────
+
+
+class Daemon:
+    def __init__(self, prefer: str | None):
+        self.prefer = prefer
+        self.sel = selectors.DefaultSelector()
+        self.session: Session | None = None
+        self.status = "starting"
+        self.error = ""
+        self.bt_powered = True
+        self.next_discover = 0.0
+        self.backoff = DISCOVER_S
+        self.last_emit = ""
+        self.last_emit_at = 0.0
+        self.running = True
+        self.server = self._listen()
+        self.sel.register(self.server, selectors.EVENT_READ, ("server", None))
+
+    def _listen(self) -> socket.socket:
+        with socket_lock():
+            return self._take_over(socket_path())
+
+    def _take_over(self, path: str) -> socket.socket:
+        # Take over from an older daemon (e.g. one left behind by a shell reload).
+        try:
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(1)
+            c.connect(path)
+            c.sendall(b'{"cmd":"quit"}\n')
+            c.recv(256)
+            c.close()
+            time.sleep(0.5)
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(path)
+        os.chmod(path, 0o600)
+        # Ownership token: inode numbers can be reused after unlink, so the
+        # socket is only ever removed by the daemon whose token is recorded.
+        self.owner_token = f"{os.getpid()}-{time.time_ns()}"
+        with open(owner_path(), "w") as f:
+            f.write(self.owner_token)
+        s.listen(8)
+        s.setblocking(False)
+        return s
+
+    # Output --------------------------------------------------------------------
+
+    def state(self) -> dict:
+        base = {
+            "type": "state",
+            "schema": SCHEMA,
+            "status": self.status,
+            "error": self.error,
+            "bluetooth": self.bt_powered,
+        }
+        if self.session:
+            base.update(self.session.snapshot())
+        else:
+            base["connected"] = False
+        return base
+
+    def emit(self, force: bool = False) -> None:
+        line = json.dumps(self.state(), separators=(",", ":"), ensure_ascii=False)
+        now = time.monotonic()
+        if not force and line == self.last_emit and now - self.last_emit_at < HEARTBEAT_S:
+            return
+        self.last_emit = line
+        self.last_emit_at = now
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # Our reader (the shell) is gone.
+            self.running = False
+
+    # Connection management -------------------------------------------------------
+
+    def drop(self, reason: str = "") -> None:
+        if self.session:
+            if self.session.sock:
+                try:
+                    self.sel.unregister(self.session.sock)
+                except (KeyError, ValueError):
+                    pass
+            self.session.close()
+        self.session = None
+        if reason:
+            log("disconnected:", reason)
+        self.next_discover = time.monotonic() + 1.0
+
+    def discover(self) -> None:
+        dev, powered = find_airpods(self.prefer)
+        self.bt_powered = powered
+        if not powered:
+            self.status = "bluetooth_off"
+            self.error = ""
+            self.next_discover = time.monotonic() + DISCOVER_S
+            return
+        if not dev:
+            self.status = "no_device"
+            self.error = ""
+            self.next_discover = time.monotonic() + DISCOVER_S
+            return
+        session = Session(dev)
+        self.status = "connecting"
+        self.emit()
+        try:
+            session.open()
+        except OSError as e:
+            self.status = "error"
+            self.error = f"Could not open the AirPods control channel: {e.strerror or e}"
+            log(self.error)
+            self.next_discover = time.monotonic() + self.backoff
+            self.backoff = min(self.backoff * 2, 60)
+            return
+        self.session = session
+        self.status = "connected"
+        self.error = ""
+        self.backoff = DISCOVER_S
+        self.sel.register(session.sock, selectors.EVENT_READ, ("aap", None))
+        log("connected to", dev["name"], dev["address"])
+
+    def on_aap(self) -> None:
+        s = self.session
+        if not s or not s.sock:
+            return
+        changed = False
+        while True:
+            try:
+                data = s.sock.recv(4096)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                self.drop(str(e))
+                self.emit(force=True)
+                return
+            if not data:
+                self.drop("channel closed")
+                self.emit(force=True)
+                return
+            changed |= s.handle(data)
+        if changed:
+            self.emit()
+
+    # Commands --------------------------------------------------------------------
+
+    def on_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2)
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            req = json.loads(buf.decode() or "{}")
+            reply = self.command(req.get("cmd", ""), [str(a) for a in req.get("args", [])])
+        except Exception as e:  # noqa: BLE001 - every failure goes back to the client
+            reply = {"ok": False, "error": str(e)}
+        try:
+            conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+        except OSError:
+            pass
+        conn.close()
+        if reply.get("ok") and reply.get("changed"):
+            self.emit()
+
+    def command(self, cmd: str, args: list[str]) -> dict:
+        if cmd == "quit":
+            self.running = False
+            return {"ok": True}
+        if cmd == "status":
+            return {"ok": True, "state": self.state()}
+        if cmd == "reconnect":
+            self.drop("reconnect requested")
+            self.next_discover = 0
+            return {"ok": True}
+        s = self.session
+        if not s:
+            return {"ok": False, "error": "No AirPods connected"}
+        try:
+            if cmd == "mode":
+                if not args:
+                    raise ValueError("usage: mode off|anc|transparency|adaptive")
+                s.set("listening_mode", args[0])
+                return {"ok": True, "changed": True, "mode": args[0]}
+            if cmd == "cycle":
+                return {"ok": True, "changed": True, "mode": s.cycle()}
+            if cmd == "set":
+                if len(args) < 2:
+                    raise ValueError("usage: set <setting> <value>")
+                s.set(args[0], " ".join(args[1:]))
+                return {"ok": True, "changed": True}
+            if cmd == "settings":
+                return {"ok": True, "settings": s.snapshot()["settings"]}
+        except (ValueError, RuntimeError) as e:
+            return {"ok": False, "error": str(e)}
+        except OSError as e:
+            self.drop(str(e))
+            return {"ok": False, "error": f"Lost the AirPods connection: {e}"}
+        return {"ok": False, "error": f"unknown command '{cmd}'"}
+
+    # Main loop -------------------------------------------------------------------
+
+    def run(self) -> None:
+        self.emit(force=True)
+        while self.running:
+            now = time.monotonic()
+            if not self.session and now >= self.next_discover:
+                self.discover()
+                self.emit()
+            if now - self.last_emit_at >= HEARTBEAT_S:
+                self.emit(force=True)  # heartbeat: lets the shell notice a dead helper
+            if os.getppid() == 1:
+                break
+            timeout = HEARTBEAT_S
+            if not self.session:
+                timeout = max(0.2, min(HEARTBEAT_S, self.next_discover - time.monotonic()))
+            for key, _ in self.sel.select(timeout):
+                kind = key.data[0]
+                if kind == "server":
+                    try:
+                        conn, _ = self.server.accept()
+                    except OSError:
+                        continue
+                    self.on_client(conn)
+                elif kind == "aap":
+                    self.on_aap()
+        self.drop()
+        try:
+            self.server.close()
+            # A newer daemon may have taken the path over; leave its socket alone.
+            with socket_lock():
+                with open(owner_path()) as f:
+                    owner = f.read()
+                if owner == self.owner_token:
+                    os.unlink(socket_path())
+                    os.unlink(owner_path())
+        except OSError:
+            pass
+
+
+def die_with_parent() -> None:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+# ── Client ────────────────────────────────────────────────────────────────────
+
+
+def client(cmd: str, args: list[str]) -> int:
+    try:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(8)
+        c.connect(socket_path())
+        c.sendall((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = c.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        c.close()
+    except OSError as e:
+        print(f"airpodsd is not running ({e.strerror or e})", file=sys.stderr)
+        return 2
+    try:
+        reply = json.loads(buf.decode())
+    except ValueError:
+        print("bad reply from airpodsd", file=sys.stderr)
+        return 1
+    if not reply.get("ok"):
+        print(reply.get("error", "failed"), file=sys.stderr)
+        return 1
+    if "state" in reply:
+        print(json.dumps(reply["state"], indent=2, ensure_ascii=False))
+    elif "settings" in reply:
+        print(json.dumps(reply["settings"], indent=2, ensure_ascii=False))
+    elif "mode" in reply:
+        print(reply["mode"])
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "daemon":
+        prefer = None
+        if "--address" in argv:
+            i = argv.index("--address")
+            prefer = argv[i + 1] if i + 1 < len(argv) else None
+        die_with_parent()
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        d = Daemon(prefer)
+        try:
+            d.run()
+        except KeyboardInterrupt:
+            pass
+        except SystemExit:
+            d.drop()
+            raise
+        return 0
+    return client(argv[0], argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
