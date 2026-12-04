@@ -590,6 +590,8 @@ class Daemon:
         self.last_emit = ""
         self.last_emit_at = 0.0
         self.running = True
+        self.audio: dict | None = None
+        self.next_audio = 0.0
         self.server = self._listen()
         self.sel.register(self.server, selectors.EVENT_READ, ("server", None))
 
@@ -637,6 +639,7 @@ class Daemon:
         }
         if self.session:
             base.update(self.session.snapshot())
+            base["audio"] = self.audio
         else:
             base["connected"] = False
         return base
@@ -666,6 +669,7 @@ class Daemon:
                     pass
             self.session.close()
         self.session = None
+        self.audio = None
         if reason:
             log("disconnected:", reason)
         self.next_discover = time.monotonic() + 1.0
@@ -700,7 +704,19 @@ class Daemon:
         self.error = ""
         self.backoff = DISCOVER_S
         self.sel.register(session.sock, selectors.EVENT_READ, ("aap", None))
+        self.next_audio = 0
         log("connected to", dev["name"], dev["address"])
+
+    def refresh_audio(self) -> bool:
+        """Re-read the audio link. Returns True when it changed."""
+        self.next_audio = time.monotonic() + AUDIO_POLL_S
+        if not self.session:
+            return False
+        objects = pw_dump()
+        audio = audio_link(objects, self.session.dev["address"]) if objects is not None else None
+        changed = audio != self.audio
+        self.audio = audio
+        return changed
 
     def on_aap(self) -> None:
         s = self.session
@@ -791,12 +807,16 @@ class Daemon:
             if not self.session and now >= self.next_discover:
                 self.discover()
                 self.emit()
+            if self.session and now >= self.next_audio and self.refresh_audio():
+                self.emit()
             if now - self.last_emit_at >= HEARTBEAT_S:
                 self.emit(force=True)  # heartbeat: lets the shell notice a dead helper
             if os.getppid() == 1:
                 break
             timeout = HEARTBEAT_S
-            if not self.session:
+            if self.session:
+                timeout = max(0.2, min(HEARTBEAT_S, self.next_audio - time.monotonic()))
+            else:
                 timeout = max(0.2, min(HEARTBEAT_S, self.next_discover - time.monotonic()))
             for key, _ in self.sel.select(timeout):
                 kind = key.data[0]
