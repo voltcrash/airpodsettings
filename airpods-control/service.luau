@@ -25,6 +25,7 @@ local pausedPlayer = nil -- busName of the player we paused
 local inEarAtPause = 0
 
 local lowAlerted = false
+local alertAddress = nil -- pair the alert latch belongs to
 
 local function shellQuote(s)
 	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
@@ -90,6 +91,10 @@ end
 local function handleBattery(s)
 	if noctalia.getConfig("low_battery_alert") == false or not s.connected then
 		return
+	end
+	if s.address ~= alertAddress then
+		alertAddress = s.address
+		lowAlerted = false
 	end
 	-- Lowest discharging bud (or headset): a charging bud must not hide a draining one.
 	local level = nil
