@@ -16,6 +16,7 @@ Stdlib only. Two modes:
       set <setting> <value>  e.g. set conversation_awareness on
       settings               list the settings the connected device reported
       reconnect              drop and re-open the AAP connection
+      audio                  print the Bluetooth audio link (profile, codec, mic)
 
 The protocol is documented by the LibrePods project
 (https://github.com/librepods-org/librepods, docs/). Only the packet layouts are
@@ -50,8 +51,11 @@ OP_CONTROL = 0x09
 OP_METADATA = 0x1D
 OP_CONVERSATION = 0x4B
 
+AUTOSWITCH_KEY = "bluetooth.autoswitch-to-headset-profile"
+
 HEARTBEAT_S = 10
 DISCOVER_S = 4
+AUDIO_POLL_S = 3
 SCHEMA = 1
 
 MODE_NAMES = {1: "off", 2: "anc", 3: "transparency", 4: "adaptive"}
@@ -189,6 +193,102 @@ def find_airpods(prefer: str | None = None) -> tuple[dict | None, bool]:
                 return d, powered
         return None, powered
     return (found[0] if found else None), powered
+
+
+# ── PipeWire audio link ───────────────────────────────────────────────────────
+#
+# While an app records from a Bluetooth headset, WirePlumber switches it from
+# A2DP (stereo playback, no mic) to the HFP headset profile (mic, but mono
+# voice-band audio). That is the "audio quality dies when the mic is on" drop.
+
+
+def pw_dump() -> list | None:
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        objects = json.loads(out.stdout)
+    except ValueError:
+        return None
+    return objects if isinstance(objects, list) else None
+
+
+def _props(obj: dict) -> dict:
+    return ((obj.get("info") or {}).get("props")) or {}
+
+
+def _profile_kind(name: str) -> str:
+    if name.startswith("a2dp-sink"):
+        return "a2dp"
+    if name.startswith("headset-head-unit"):
+        return "headset"
+    if name == "off":
+        return "off"
+    return "other"
+
+
+def audio_link(objects: list, address: str) -> dict | None:
+    """The AirPods' PipeWire profile and codec, and the mic apps record from.
+    None when PipeWire has no device for this address."""
+    addr = address.lower()
+    device = None
+    codecs = {}
+    descriptions = {}
+    metadata = {}
+    for o in objects:
+        kind = o.get("type", "")
+        if kind == "PipeWire:Interface:Metadata":
+            name = (o.get("props") or {}).get("metadata.name")
+            metadata[name] = {m.get("key"): m.get("value")
+                              for m in o.get("metadata") or [] if m.get("subject") == 0}
+            continue
+        p = _props(o)
+        if kind == "PipeWire:Interface:Node" and p.get("node.name"):
+            descriptions[p["node.name"]] = p.get("node.description") or p.get("node.nick") or p["node.name"]
+        if str(p.get("api.bluez5.address", "")).lower() != addr:
+            continue
+        if kind == "PipeWire:Interface:Device":
+            device = o
+        elif kind == "PipeWire:Interface:Node" and p.get("api.bluez5.codec"):
+            codecs[p.get("media.class", "")] = p["api.bluez5.codec"]
+    if device is None:
+        return None
+    params = (device.get("info") or {}).get("params") or {}
+    current = (params.get("Profile") or [{}])[0].get("name", "")
+    default_source = (metadata.get("default") or {}).get("default.audio.source") or {}
+    autoswitch = (metadata.get("sm-settings") or {}).get(AUTOSWITCH_KEY)
+    return {
+        "profile": _profile_kind(current) if current else None,
+        "codec": codecs.get("Audio/Sink") or codecs.get("Audio/Source"),
+        "mic": descriptions.get(default_source.get("name", "")),
+        # WirePlumber's autoswitch off = stay on A2DP when an app records.
+        "keep_quality": autoswitch is False,
+        "wireplumber": isinstance(autoswitch, bool),
+        "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []))
+                            if k in ("a2dp", "headset")}),
+    }
+
+
+def profile_target(objects: list, address: str, kind: str) -> tuple[int, int]:
+    """(device id, profile index) of the best profile of a kind. PipeWire
+    gives the bare name ("a2dp-sink", "headset-head-unit") to the best codec."""
+    addr = address.lower()
+    bare = {"a2dp": "a2dp-sink", "headset": "headset-head-unit"}[kind]
+    for o in objects:
+        if o.get("type") != "PipeWire:Interface:Device":
+            continue
+        if str(_props(o).get("api.bluez5.address", "")).lower() != addr:
+            continue
+        profiles = [e for e in ((o.get("info") or {}).get("params") or {}).get("EnumProfile") or []
+                    if _profile_kind(e.get("name", "")) == kind and e.get("available") != "no"]
+        profiles.sort(key=lambda e: (e.get("name") != bare, -int(e.get("priority") or 0)))
+        if profiles:
+            return int(o["id"]), int(profiles[0]["index"])
+        break
+    raise RuntimeError(f"The AirPods have no {kind} profile in PipeWire")
 
 
 # ── Device session ────────────────────────────────────────────────────────────
