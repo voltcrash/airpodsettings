@@ -122,6 +122,10 @@ def socket_path() -> str:
     return os.path.join(runtime_dir(), "control.sock")
 
 
+def owner_path() -> str:
+    return os.path.join(runtime_dir(), "control.owner")
+
+
 def socket_lock():
     """Held while a daemon replaces or removes the control socket, so a
     takeover and an old daemon's cleanup never interleave."""
@@ -512,7 +516,11 @@ class Daemon:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.bind(path)
         os.chmod(path, 0o600)
-        self.socket_ino = os.stat(path).st_ino
+        # Ownership token: inode numbers can be reused after unlink, so the
+        # socket is only ever removed by the daemon whose token is recorded.
+        self.owner_token = f"{os.getpid()}-{time.time_ns()}"
+        with open(owner_path(), "w") as f:
+            f.write(self.owner_token)
         s.listen(8)
         s.setblocking(False)
         return s
@@ -705,8 +713,11 @@ class Daemon:
             self.server.close()
             # A newer daemon may have taken the path over; leave its socket alone.
             with socket_lock():
-                if os.stat(socket_path()).st_ino == self.socket_ino:
+                with open(owner_path()) as f:
+                    owner = f.read()
+                if owner == self.owner_token:
                     os.unlink(socket_path())
+                    os.unlink(owner_path())
         except OSError:
             pass
 
