@@ -236,6 +236,32 @@ def _profile_kind(name: str) -> str:
     return "other"
 
 
+def recording_apps(objects: list) -> list[dict]:
+    """Apps capturing from a mic right now: running input streams, minus
+    filter/loopback internals (node.link-group) and sink monitors."""
+    nodes = {o.get("id"): o for o in objects if o.get("type") == "PipeWire:Interface:Node"}
+    sources = {}
+    for o in objects:
+        if o.get("type") == "PipeWire:Interface:Link":
+            info = o.get("info") or {}
+            sources.setdefault(info.get("input-node-id"), info.get("output-node-id"))
+    out = []
+    for nid, o in nodes.items():
+        p = _props(o)
+        if p.get("media.class") != "Stream/Input/Audio" or (o.get("info") or {}).get("state") != "running":
+            continue
+        if p.get("node.link-group") or p.get("stream.capture.sink") in (True, "true") or p.get("stream.monitor") in (True, "true"):
+            continue
+        src = _props(nodes.get(sources.get(nid), {}))
+        entry = {
+            "app": p.get("application.name") or p.get("application.process.binary") or p.get("node.name") or "?",
+            "mic": src.get("node.description") or src.get("node.nick") or src.get("node.name"),
+        }
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
 def audio_link(objects: list, address: str) -> dict | None:
     """The AirPods' PipeWire profile and codec, and the mic apps record from.
     None when PipeWire has no device for this address."""
@@ -272,6 +298,7 @@ def audio_link(objects: list, address: str) -> dict | None:
         "mic": descriptions.get(default_source.get("name", "")),
         # WirePlumber's autoswitch off = stay on A2DP when an app records.
         "keep_quality": autoswitch is False,
+        "recording": recording_apps(objects),
         "wireplumber": isinstance(autoswitch, bool),
         "profiles": sorted({k for k in map(_profile_kind, (e.get("name", "") for e in params.get("EnumProfile") or []
                                                             if e.get("available") != "no"))
