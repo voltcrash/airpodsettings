@@ -49,3 +49,48 @@ default = true
 [[service]]
 id = "service"
 entry = "service.luau"
+
+[[widget]]
+id = "airpods"
+entry = "widget.luau"
+
+  # Left opens the panel, right cycles the listening mode.
+  [widget.actions]
+  left = "panel-toggle oltt/airpods-control:panel"
+  right = "plugin oltt/airpods-control:service all cycle"
+
+  [[widget.setting]]
+  key = "hide_when_disconnected"
+  type = "bool"
+  label_key = "settings.hide_when_disconnected.label"
+  description_key = "settings.hide_when_disconnected.description"
+  default = false
+
+  [[widget.setting]]
+  key = "show_battery"
+  type = "bool"
+  label_key = "settings.show_battery.label"
+  description_key = "settings.show_battery.description"
+  default = true
+
+  [[widget.setting]]
+  key = "show_mode"
+  type = "bool"
+  label_key = "settings.show_mode.label"
+  description_key = "settings.show_mode.description"
+  default = false
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 440
+height = "content"
+max_height = 600
+placement = "attached"
+position = "auto"
+open_near_click = true
+
+# Control-center tile: shows the listening mode, click cycles it.
+[[shortcut]]
+id = "mode"
+entry = "shortcut.luau"
