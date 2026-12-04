@@ -836,10 +836,10 @@ class Daemon:
 
     def audio_command(self, args: list[str]) -> dict:
         if not args:
-            self.refresh_audio()
+            changed = self.refresh_audio()
             if self.audio is None:
                 raise RuntimeError("PipeWire has no audio device for the AirPods")
-            return {"ok": True, "audio": self.audio}
+            return {"ok": True, "audio": self.audio, "changed": changed}
         if args[0] == "keep_quality" and len(args) == 2:
             value = args[1].lower()
             if value not in ("on", "off"):
