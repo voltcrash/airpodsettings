@@ -79,3 +79,13 @@ entry = "widget.luau"
   label_key = "settings.show_mode.label"
   description_key = "settings.show_mode.description"
   default = false
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 440
+height = "content"
+max_height = 600
+placement = "attached"
+position = "auto"
+open_near_click = true
