@@ -25,6 +25,7 @@ used here; no LibrePods code is included.
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import json
 import os
 import selectors
@@ -119,6 +120,14 @@ def state_dir() -> str:
 
 def socket_path() -> str:
     return os.path.join(runtime_dir(), "control.sock")
+
+
+def socket_lock():
+    """Held while a daemon replaces or removes the control socket, so a
+    takeover and an old daemon's cleanup never interleave."""
+    f = open(os.path.join(runtime_dir(), "control.lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
 
 
 # ── BlueZ discovery ───────────────────────────────────────────────────────────
@@ -481,7 +490,10 @@ class Daemon:
         self.sel.register(self.server, selectors.EVENT_READ, ("server", None))
 
     def _listen(self) -> socket.socket:
-        path = socket_path()
+        with socket_lock():
+            return self._take_over(socket_path())
+
+    def _take_over(self, path: str) -> socket.socket:
         # Take over from an older daemon (e.g. one left behind by a shell reload).
         try:
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -692,8 +704,9 @@ class Daemon:
         try:
             self.server.close()
             # A newer daemon may have taken the path over; leave its socket alone.
-            if os.stat(socket_path()).st_ino == self.socket_ino:
-                os.unlink(socket_path())
+            with socket_lock():
+                if os.stat(socket_path()).st_ino == self.socket_ino:
+                    os.unlink(socket_path())
         except OSError:
             pass
 

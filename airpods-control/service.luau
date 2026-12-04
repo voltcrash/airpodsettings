@@ -38,8 +38,13 @@ local function publish()
 	noctalia.state.set(common.STATE_KEY, out)
 end
 
-local function media(action)
-	noctalia.runAsync({ "noctalia", "msg", "media", action })
+-- Address the MPRIS player directly, so a switch of the active player
+-- between the check and the command cannot redirect it.
+local function media(busName, method)
+	noctalia.runAsync({
+		"busctl", "--user", "call", busName,
+		"/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method,
+	})
 end
 
 local function countInEar(s)
@@ -66,7 +71,7 @@ local function handleEar(s)
 		if inEar < prevInEar then
 			local player = noctalia.mediaPlayer()
 			if player ~= nil and player.status == "Playing" then
-				media("pause")
+				media(player.busName, "Pause")
 				pausedPlayer = player.busName
 				inEarAtPause = prevInEar
 			end
@@ -74,7 +79,7 @@ local function handleEar(s)
 			-- Resume only the player we paused, and only if it is still paused.
 			local player = noctalia.mediaPlayer()
 			if player ~= nil and player.busName == pausedPlayer and player.status == "Paused" then
-				media("play")
+				media(pausedPlayer, "Play")
 			end
 			pausedPlayer = nil
 		end
@@ -94,7 +99,10 @@ local function handleBattery(s)
 			level = p.level
 		end
 	end
-	if level == nil or level >= LOW_BATTERY_RESET then
+	if level == nil then
+		return -- no reading (or all charging): keep the alert latch as it is
+	end
+	if level >= LOW_BATTERY_RESET then
 		lowAlerted = false
 	elseif level <= LOW_BATTERY and not lowAlerted then
 		lowAlerted = true
