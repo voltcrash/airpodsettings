@@ -412,10 +412,13 @@ function render()
 		if common.supports(state, "listening_mode") then
 			table.insert(body, listeningSection())
 		end
-		for _, section in ipairs({ audioSection(), controlsSection() }) do
-			if section ~= nil then
-				table.insert(body, section)
-			end
+		-- Not ipairs over a literal: a nil Audio section would hide Controls.
+		local audio, controls = audioSection(), controlsSection()
+		if audio ~= nil then
+			table.insert(body, audio)
+		end
+		if controls ~= nil then
+			table.insert(body, controls)
 		end
 		table.insert(body, moreSection())
 	else
