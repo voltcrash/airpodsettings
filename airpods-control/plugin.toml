@@ -1,0 +1,51 @@
+# AirPods Control for Noctalia.
+#
+# The service starts bin/airpodsd (Python 3, stdlib only), which opens Apple's
+# accessory protocol channel (L2CAP PSM 0x1001) to the connected AirPods and
+# streams their state as JSON lines. The bar widget, panel and control-center
+# tile read that state through noctalia.state and send commands back through
+# the service. Nothing to build, no root, no BlueZ changes.
+
+id = "oltt/airpods-control"
+name = "AirPods Control"
+version = "0.1.0"
+plugin_api = 51
+author = "oltt"
+license = "MIT"
+icon = "device-airpods"
+description = "AirPods battery, listening modes (ANC, Transparency, Adaptive), Conversation Awareness, Personalized Volume, press-and-hold and more, right in the bar."
+tags = ["audio", "bar", "panel", "service", "hardware", "indicator"]
+dependencies = ["python3"]
+
+# Plugin-level settings, read by the service.
+[[setting]]
+key = "device_address"
+type = "string"
+label_key = "settings.device_address.label"
+description_key = "settings.device_address.description"
+default = ""
+
+[[setting]]
+key = "pause_on_removal"
+type = "bool"
+label_key = "settings.pause_on_removal.label"
+description_key = "settings.pause_on_removal.description"
+default = true
+
+[[setting]]
+key = "low_battery_alert"
+type = "bool"
+label_key = "settings.low_battery_alert.label"
+description_key = "settings.low_battery_alert.description"
+default = true
+
+[[setting]]
+key = "osd_on_mode_change"
+type = "bool"
+label_key = "settings.osd_on_mode_change.label"
+description_key = "settings.osd_on_mode_change.description"
+default = true
+
+[[service]]
+id = "service"
+entry = "service.luau"

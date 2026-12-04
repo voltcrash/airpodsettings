@@ -1,0 +1,14 @@
+# Local Noctalia plugin source. One [[plugin]] row per plugin subdirectory.
+
+[[plugin]]
+id = "oltt/airpods-control"
+name = "AirPods Control"
+version = "0.1.0"
+updated_at = 1796406073
+added_at = 1796406073
+author = "oltt"
+license = "MIT"
+icon = "device-airpods"
+description = "AirPods battery, listening modes (ANC, Transparency, Adaptive), Conversation Awareness, Personalized Volume, press-and-hold and more, right in the bar."
+plugin_api = 51
+tags = ["audio", "bar", "panel", "service", "hardware", "indicator"]

@@ -1,0 +1,148 @@
+{
+  "about": {
+    "address": "Address",
+    "firmware": "Firmware",
+    "model": "Model",
+    "product": "Product",
+    "serial": "Serial"
+  },
+  "battery": {
+    "case": "Case",
+    "charging": "Charging",
+    "headphones": "Headphones",
+    "in_case": "In case",
+    "in_ear": "In ear",
+    "left": "Left",
+    "out": "Out",
+    "right": "Right"
+  },
+  "choice": {
+    "automatic": "Automatic",
+    "default": "Default",
+    "left": "Always left",
+    "longer": "Longer",
+    "longest": "Longest",
+    "right": "Always right",
+    "shorter": "Shorter",
+    "shortest": "Shortest",
+    "slower": "Slower",
+    "slowest": "Slowest"
+  },
+  "common": {
+    "off": "Off",
+    "on": "On"
+  },
+  "errors": {
+    "command_failed": "The AirPods did not accept that change"
+  },
+  "hint": {
+    "bluetooth_off": "Turn Bluetooth on and connect your AirPods.",
+    "connecting": "Opening the AirPods control channel…",
+    "error": "Connected over Bluetooth, but the control channel could not be opened. Try reconnecting the AirPods.",
+    "no_device": "Connect your AirPods from the Bluetooth menu. Settings appear here as soon as they connect.",
+    "no_python": "This plugin needs python3 on PATH."
+  },
+  "mode": {
+    "adaptive": "Adaptive",
+    "anc": "Noise Cancellation",
+    "off": "Off",
+    "transparency": "Transparency",
+    "unknown": "Unknown"
+  },
+  "mode_hint": {
+    "adaptive": "Adaptive Audio: blends Transparency and Noise Cancellation to your surroundings",
+    "anc": "Noise Cancellation: blocks outside sound",
+    "off": "Noise control off",
+    "transparency": "Transparency: lets outside sound in"
+  },
+  "mode_short": {
+    "adaptive": "Adaptive",
+    "anc": "ANC",
+    "off": "Off",
+    "transparency": "Transparency"
+  },
+  "notify": {
+    "low_battery_body": "{name} is at {level}%.",
+    "low_battery_title": "AirPods battery low"
+  },
+  "panel": {
+    "about": "ABOUT",
+    "accessibility": "ACCESSIBILITY",
+    "assumed": "(Not reported by the AirPods; showing the last value set here.)",
+    "audio": "AUDIO",
+    "cycle_add": "Add to the press-and-hold cycle",
+    "cycle_remove": "Remove from the press-and-hold cycle",
+    "controls": "CONTROLS",
+    "listening_mode": "LISTENING MODE",
+    "more": "MORE SETTINGS",
+    "retry": "Reconnect",
+    "speaking": "You're talking, media is lowered",
+    "title": "AirPods"
+  },
+  "settings": {
+    "device_address": {
+      "description": "Bluetooth address of the AirPods to control (AA:BB:CC:DD:EE:FF). Leave empty to use the first connected pair.",
+      "label": "Device address"
+    },
+    "hide_when_disconnected": {
+      "description": "Remove the icon from the bar while no AirPods are connected.",
+      "label": "Hide when disconnected"
+    },
+    "low_battery_alert": {
+      "description": "Show a notification when an AirPod drops to 15%.",
+      "label": "Low battery notification"
+    },
+    "osd_on_mode_change": {
+      "description": "Show an on-screen popup when the listening mode is cycled from the bar, the control center or a keybind.",
+      "label": "Show mode changes on screen"
+    },
+    "pause_on_removal": {
+      "description": "Pause media when you take an AirPod out, and resume when you put it back.",
+      "label": "Pause when removed"
+    },
+    "show_battery": {
+      "description": "Show the lowest AirPod battery level next to the icon.",
+      "label": "Show battery"
+    },
+    "show_mode": {
+      "description": "Show the listening-mode icon next to the AirPods icon.",
+      "label": "Show listening mode"
+    }
+  },
+  "settings_ui": {
+    "adaptive_less": "Less noise",
+    "adaptive_more": "More noise",
+    "adaptive_strength": "Adaptive strength",
+    "allow_off": "Allow Off mode",
+    "allow_off_caption": "Let press-and-hold and the mode picker turn noise control off.",
+    "conversation_awareness": "Conversation Awareness",
+    "conversation_awareness_caption": "Lowers media and reduces background noise when you start talking.",
+    "ear_detection": "Automatic ear detection",
+    "ear_detection_caption": "Route audio to the AirPods only while they are in your ears.",
+    "in_case_tone": "Case sounds",
+    "in_case_tone_caption": "Play sounds from the charging case.",
+    "listening_cycle": "Press and hold cycles between",
+    "listening_cycle_caption": "Pick at least two modes for the stem's press-and-hold.",
+    "mic_mode": "Microphone",
+    "one_bud_anc": "Noise control with one AirPod",
+    "one_bud_anc_caption": "Keep Noise Cancellation and Transparency on with only one AirPod in.",
+    "personalized_volume": "Personalized Volume",
+    "personalized_volume_caption": "Adjusts media volume to your environment over time.",
+    "press_hold_duration": "Press and hold duration",
+    "press_speed": "Press speed",
+    "sleep_detection": "Pause media when falling asleep",
+    "sleep_detection_caption": "The AirPods pause playback when they detect you have fallen asleep.",
+    "volume_swipe": "Volume control",
+    "volume_swipe_caption": "Swipe up or down on the stem to change the volume.",
+    "volume_swipe_interval": "Volume swipe length"
+  },
+  "status": {
+    "bluetooth_off": "Bluetooth is off",
+    "connected": "Connected",
+    "connecting": "Connecting…",
+    "error": "Could not connect",
+    "no_device": "No AirPods connected",
+    "no_python": "python3 not found",
+    "starting": "Starting…"
+  }
+}
