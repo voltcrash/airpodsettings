@@ -1101,7 +1101,10 @@ pub(crate) mod tests {
             let mut s = Session::new(max);
             s.handle(&pkt("04000400 0900 0d 02000000"));
             // AirPods Max: no microphone choice, no case speaker.
-            assert_eq!(s.snapshot()["supported"], json!(["allow_off", "ear_detection", "listening_cycle", "listening_mode"]));
+            assert_eq!(
+                s.snapshot()["supported"],
+                json!(["allow_off", "ear_detection", "listening_cycle", "listening_mode"])
+            );
             let buds = Device { product: 0x2019, ..pods() };
             let mut s = Session::new(buds);
             s.handle(&pkt("04000400 0900 0d 02000000"));
@@ -1117,18 +1120,27 @@ pub(crate) mod tests {
             // Set here but not echoed back: still assumed.
             let snap = s.snapshot();
             assert_eq!(snap["settings"]["mic_mode"], "left");
-            assert_eq!(snap["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
             // Echoed back: confirmed, which is a change to publish.
             assert!(s.handle(&pkt("04000400 0900 01 02000000")));
             assert!(!s.handle(&pkt("04000400 0900 01 02000000")));
-            assert_eq!(s.snapshot()["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle"]));
+            assert_eq!(
+                s.snapshot()["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle"])
+            );
             let mut again = Session::new(pods());
             again.handle(&pkt("04000400 0900 0d 02000000"));
             let snap = again.snapshot();
             assert_eq!(snap["settings"]["ear_detection"], false);
             assert_eq!(snap["settings"]["mic_mode"], "left");
             assert_eq!(snap["settings"]["in_case_tone"], true);
-            assert_eq!(snap["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
         });
     }
 
@@ -1143,7 +1155,10 @@ pub(crate) mod tests {
                 snap["supported"],
                 json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "listening_mode", "mic_mode"])
             );
-            assert_eq!(snap["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
             assert_eq!(snap["settings"]["allow_off"], false);
             assert_eq!(snap["settings"]["listening_cycle"], json!(["transparency", "anc"]));
             assert_eq!(snap["settings"]["ear_detection"], true);
@@ -1154,7 +1169,10 @@ pub(crate) mod tests {
             assert_eq!(snap["family"], "pro");
             assert_eq!(snap["name"], "Pods");
             s.handle(&pkt("04000400 0900 34 02000000"));
-            assert_eq!(s.snapshot()["assumed"], json!(["ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
+            assert_eq!(
+                s.snapshot()["assumed"],
+                json!(["ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
             // Reported values win over the assumed ones.
             s.handle(&pkt("04000400 0900 0a 02000000"));
             assert_eq!(s.snapshot()["settings"]["ear_detection"], false);
