@@ -93,10 +93,7 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           pipewire &
           for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
-          # Release: pipewire-rs debug-asserts that sequence numbers carry
-          # PipeWire 1.x's async bit, which 0.3.x servers don't set. Release
-          # builds (what ships) compare the masked numbers and work on both.
-          cargo test --release --locked live_graph_matches_pw_dump -- --ignored --nocapture
+          cargo test --locked live_graph_matches_pw_dump -- --ignored --nocapture
 
       - name: Release build
         run: |

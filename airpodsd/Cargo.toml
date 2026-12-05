@@ -18,3 +18,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# libspa debug-asserts that every core `done` sequence number carries the
+# async bit. PipeWire 0.3.x servers also send `done(<global id>, 0)` as a
+# generation notice, which would abort debug builds before pw.rs can ignore
+# it (it only acts on done events for the core). Release builds don't assert.
+[profile.dev.package.libspa]
+debug-assertions = false
