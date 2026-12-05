@@ -176,6 +176,10 @@ pub struct Session {
     /// The name given on this connection. It wins over metadata, which may
     /// have been sent before the rename.
     renamed: Option<String>,
+    /// The name BlueZ took as its alias from us, if any (bluez::Aliases).
+    pub given_alias: Option<String>,
+    /// The name last handed to BlueZ on this connection.
+    pub alias_asked: Option<String>,
     speaking: bool,
     remembered: Map<String, Value>,
     /// The broadcast keys, from OP_KEYS or saved from an earlier connection.
@@ -184,6 +188,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(dev: Device) -> Session {
+        let given_alias = load_alias(&dev.address);
         let remembered = load_remembered(&dev.address);
         let keys = load_keys(&dev.address);
         Session {
@@ -196,6 +201,8 @@ impl Session {
             ear: (Value::Null, Value::Null),
             meta: Vec::new(),
             renamed: None,
+            given_alias,
+            alias_asked: None,
             speaking: false,
             remembered,
             keys,
@@ -512,15 +519,6 @@ impl Session {
         self.renamed.as_deref().or(self.meta("name"))
     }
 
-    /// The name we last set as BlueZ's alias for these AirPods.
-    pub fn given_alias(&self) -> Option<&str> {
-        self.remembered.get("alias").and_then(Value::as_str)
-    }
-
-    pub fn note_alias(&mut self, name: &str) {
-        self.remember("alias", Value::from(name));
-    }
-
     fn remember(&mut self, key: &str, value: Value) {
         self.remembered.insert(key.to_string(), value);
         save_remembered(&self.dev.address, &self.remembered);
@@ -645,6 +643,23 @@ fn parse_keys(body: &[u8]) -> Option<Keys> {
 
 fn keys_path(address: &str) -> PathBuf {
     util::state_dir().join(format!("{}.keys", address.replace(':', "").to_lowercase()))
+}
+
+fn alias_path(address: &str) -> PathBuf {
+    util::state_dir().join(format!("{}.alias", address.replace(':', "").to_lowercase()))
+}
+
+/// The name we last gave BlueZ as the AirPods' alias.
+pub fn load_alias(address: &str) -> Option<String> {
+    fs::read_to_string(alias_path(address)).ok().filter(|n| !n.is_empty())
+}
+
+pub fn save_alias(address: &str, name: &str) {
+    let path = alias_path(address);
+    let _ = fs::create_dir_all(path.parent().unwrap_or(&path));
+    if let Err(e) = fs::write(&path, name) {
+        log!("could not save the AirPods' alias: {}", util::os_error_text(&e));
+    }
 }
 
 fn hex(b: &[u8]) -> String {
