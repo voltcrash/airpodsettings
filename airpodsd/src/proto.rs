@@ -249,6 +249,17 @@ impl Session {
         self.ear.0 == "case" || self.ear.1 == "case"
     }
 
+    /// The lowest level the buds (or the headset) report, as the bar shows.
+    pub fn lowest_level(&self) -> Option<u8> {
+        ["left", "right", "single"]
+            .iter()
+            .filter_map(|name| self.battery.get(*name))
+            .filter(|b| b["available"] == true)
+            .filter_map(|b| b["level"].as_u64())
+            .map(|l| l.min(100) as u8)
+            .min()
+    }
+
     pub fn close(&mut self) {
         self.sock = None;
     }
@@ -866,6 +877,20 @@ pub(crate) mod tests {
             assert!(s.handle(&pkt("04000400 0400 03 0401640201 0201")));
             assert_eq!(s.snapshot()["battery"], json!({"left": {"level": 100, "charging": false, "available": true}}));
             assert_eq!(s.snapshot()["ear"], json!({"left": null, "right": null}));
+        });
+    }
+
+    #[test]
+    fn lowest_level_skips_missing_buds_and_the_case() {
+        with_state_dir(|_| {
+            let mut s = Session::new(pods());
+            assert_eq!(s.lowest_level(), None);
+            // right 80%, left 75% charging, case 10%: the buds count.
+            s.handle(&pkt("04000400 0400 03 0201500201 04014b0101 08010a0201"));
+            assert_eq!(s.lowest_level(), Some(75));
+            // The left bud is out of reach.
+            s.handle(&pkt("04000400 0400 03 0201500201 04014b0401 08010a0201"));
+            assert_eq!(s.lowest_level(), Some(80));
         });
     }
 
