@@ -387,6 +387,27 @@ local function moreSection()
 			}))
 		end
 	end
+	-- The name, editable as in Apple's settings. Keyed by the name, so a
+	-- rename from elsewhere refills the field.
+	local name = state.name or ""
+	table.insert(infoRows, ui.row({ gap = 8, align = "center" }, {
+		ui.label({ text = noctalia.tr("about.name"), fontSize = 12, color = "on_surface_variant", width = 90 }),
+		ui.input({
+			key = "name-" .. name,
+			value = name,
+			placeholder = noctalia.tr("about.name_placeholder"),
+			fontSize = 12,
+			controlSize = "sm",
+			flexGrow = 1,
+			submitOnEnter = true,
+			onSubmit = function(v)
+				v = noctalia.string.trim(v or "")
+				if v ~= "" and v ~= name then
+					common.send("rename", v)
+				end
+			end,
+		}),
+	}))
 	info("about.product", state.product)
 	info("about.model", state.model)
 	info("about.firmware", state.firmware)

@@ -3,6 +3,8 @@
     "address": "Address",
     "firmware": "Firmware",
     "model": "Model",
+    "name": "Name",
+    "name_placeholder": "Name your AirPods",
     "product": "Product",
     "serial": "Serial"
   },
