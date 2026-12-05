@@ -35,6 +35,10 @@ pub const OP_CONTROL: u8 = 0x09;
 pub const OP_METADATA: u8 = 0x1D;
 pub const OP_CONVERSATION: u8 = 0x4B;
 pub const OP_KEYS: u8 = 0x31;
+pub const OP_RENAME: u8 = 0x1A;
+
+/// The longest name the AirPods take, in bytes of UTF-8.
+pub const NAME_MAX: usize = 32;
 
 /// Listening modes by their wire value.
 const MODES: [(u8, &str); 4] = [(1, "off"), (2, "anc"), (3, "transparency"), (4, "adaptive")];
@@ -169,6 +173,15 @@ pub struct Session {
     primary: Option<&'static str>,
     ear: (Value, Value),
     meta: Vec<(&'static str, String)>,
+    /// The name given on this connection. It wins over metadata, which may
+    /// have been sent before the rename.
+    renamed: Option<String>,
+    /// Whether we ever gave BlueZ an alias for these AirPods.
+    pub alias_ours: bool,
+    /// The name BlueZ showed when this connection started.
+    pub shown_name: String,
+    /// The name last handed to BlueZ on this connection.
+    pub alias_asked: Option<String>,
     speaking: bool,
     remembered: Map<String, Value>,
     /// The broadcast keys, from OP_KEYS or saved from an earlier connection.
@@ -177,6 +190,8 @@ pub struct Session {
 
 impl Session {
     pub fn new(dev: Device) -> Session {
+        let alias_ours = load_alias(&dev.address).is_some();
+        let shown_name = dev.name.clone();
         let remembered = load_remembered(&dev.address);
         let keys = load_keys(&dev.address);
         Session {
@@ -188,6 +203,10 @@ impl Session {
             primary: None,
             ear: (Value::Null, Value::Null),
             meta: Vec::new(),
+            renamed: None,
+            alias_ours,
+            shown_name,
+            alias_asked: None,
             speaking: false,
             remembered,
             keys,
@@ -331,7 +350,22 @@ impl Session {
         let mut start = 6;
         if payload.len() <= start || payload[start] < 32 {
             start = 0;
-            while start < payload.len() && !(32..127).contains(&payload[start]) {
+            // Printable ASCII, or a whole UTF-8 character.
+            let text_at = |i: usize| match payload[i] {
+                32..=126 => true,
+                0xC2..=0xF4 => {
+                    let len = if payload[i] >= 0xF0 {
+                        4
+                    } else if payload[i] >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    payload.get(i..i + len).is_some_and(|c| std::str::from_utf8(c).is_ok())
+                }
+                _ => false,
+            };
+            while start < payload.len() && !text_at(start) {
                 start += 1;
             }
         }
@@ -364,6 +398,29 @@ impl Session {
         pkt.extend_from_slice(&payload);
         sock.send(&pkt)?;
         Ok(())
+    }
+
+    /// Rename the AirPods. They keep the name and report it on later
+    /// connections; Apple devices show it too.
+    pub fn rename(&mut self, name: &str) -> Result<String, Error> {
+        let name = py_strip(name);
+        if name.is_empty() {
+            return usage("the name can't be empty");
+        }
+        if name.len() > NAME_MAX {
+            return usage(format!("the name can be at most {NAME_MAX} bytes"));
+        }
+        if name.chars().any(char::is_control) {
+            return usage("the name can't contain control characters");
+        }
+        let Some(sock) = &self.sock else { return usage("AirPods are not connected") };
+        let mut pkt = Vec::with_capacity(9 + name.len());
+        pkt.extend_from_slice(HDR);
+        pkt.extend_from_slice(&[OP_RENAME, 0x00, 0x01, name.len() as u8, 0x00]);
+        pkt.extend_from_slice(name.as_bytes());
+        sock.send(&pkt)?;
+        self.renamed = Some(name.to_string());
+        Ok(name.to_string())
     }
 
     fn allow_off_first(&mut self) -> Result<(), Error> {
@@ -475,6 +532,12 @@ impl Session {
         Ok(next.to_string())
     }
 
+    /// The AirPods' own name: given on this connection, or from their
+    /// metadata.
+    pub fn reported_name(&self) -> Option<&str> {
+        self.renamed.as_deref().or(self.meta("name"))
+    }
+
     fn remember(&mut self, key: &str, value: Value) {
         self.remembered.insert(key.to_string(), value);
         save_remembered(&self.dev.address, &self.remembered);
@@ -532,7 +595,7 @@ impl Session {
             ear.insert(secondary.into(), self.ear.1.clone());
         }
         let name =
-            self.meta("name").or((!self.dev.name.is_empty()).then_some(self.dev.name.as_str())).unwrap_or("AirPods");
+            self.reported_name().or((!self.dev.name.is_empty()).then_some(self.dev.name.as_str())).unwrap_or("AirPods");
         let mut out = Map::new();
         out.insert("connected".into(), self.sock.is_some().into());
         out.insert("address".into(), self.dev.address.clone().into());
@@ -599,6 +662,23 @@ fn parse_keys(body: &[u8]) -> Option<Keys> {
 
 fn keys_path(address: &str) -> PathBuf {
     util::state_dir().join(format!("{}.keys", address.replace(':', "").to_lowercase()))
+}
+
+fn alias_path(address: &str) -> PathBuf {
+    util::state_dir().join(format!("{}.alias", address.replace(':', "").to_lowercase()))
+}
+
+/// The name we last asked BlueZ to show for the AirPods.
+pub fn load_alias(address: &str) -> Option<String> {
+    fs::read_to_string(alias_path(address)).ok().filter(|n| !n.is_empty())
+}
+
+pub fn save_alias(address: &str, name: &str) {
+    let path = alias_path(address);
+    let _ = fs::create_dir_all(path.parent().unwrap_or(&path));
+    if let Err(e) = fs::write(&path, name) {
+        log!("could not save the AirPods' alias: {}", util::os_error_text(&e));
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -808,6 +888,47 @@ pub(crate) mod tests {
             assert_eq!(s.snapshot()["name"], "Pods");
             assert_eq!(s.snapshot()["model"], "M1");
             assert_eq!(s.snapshot()["firmware"], "");
+            // A name that isn't ASCII, in either layout.
+            for header in ["04000400 1d00 000000000000", "04000400 1d00 010203040506"] {
+                let mut p = pkt(header);
+                p.extend_from_slice("音楽\0A3063\0".as_bytes());
+                s.handle(&p);
+                assert_eq!(s.snapshot()["name"], "音楽", "{header}");
+            }
+            // A stray lead byte in the header isn't text.
+            let mut p = pkt("04000400 1d00 c20000000006");
+            p.extend_from_slice(b"Pods\0M1");
+            s.handle(&p);
+            assert_eq!(s.snapshot()["name"], "Pods");
+            assert_eq!(s.snapshot()["model"], "M1");
+        });
+    }
+
+    #[test]
+    fn renames_the_airpods() {
+        with_state_dir(|_| {
+            let (mut s, peer) = connected();
+            assert_eq!(s.rename("  Desk Pods ").unwrap(), "Desk Pods");
+            assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
+            assert_eq!(s.snapshot()["name"], "Desk Pods");
+            // Metadata sent before the rename doesn't undo it.
+            let mut p = pkt("04000400 1d00 000000000000");
+            p.extend_from_slice(b"Old Pods\0A3063\0");
+            s.handle(&p);
+            assert_eq!(s.reported_name(), Some("Desk Pods"));
+            assert_eq!(s.snapshot()["name"], "Desk Pods");
+            // Counted in bytes: the curly apostrophe takes three.
+            assert_eq!(s.rename("Lakshmi\u{2019}s AirPods Pro").unwrap(), "Lakshmi\u{2019}s AirPods Pro");
+            assert_eq!(&sent(&peer)[0][..18], "040004001a00011700");
+            assert_eq!(s.snapshot()["name"], "Lakshmi\u{2019}s AirPods Pro");
+            assert!(s.rename(&"x".repeat(NAME_MAX)).is_ok());
+            sent(&peer);
+            for bad in ["", "   ", &"x".repeat(NAME_MAX + 1), "a\nb"] {
+                assert!(matches!(s.rename(bad), Err(Error::Usage(_))), "{bad:?}");
+            }
+            assert!(sent(&peer).is_empty(), "nothing sent for a bad name");
+            s.sock = None;
+            assert!(matches!(s.rename("Pods"), Err(Error::Usage(_))));
         });
     }
 

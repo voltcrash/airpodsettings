@@ -1,11 +1,14 @@
 //! Finding the connected AirPods through BlueZ (via `busctl`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::proto::{AAP_UUID, APPLE_VENDOR, Device, product};
-use crate::util;
+use crate::util::{self, log};
 
 /// Python truthiness of a decoded JSON value.
 pub fn truthy(v: &Value) -> bool {
@@ -79,8 +82,8 @@ pub fn pick(objects: &Value, prefer: Option<&str>) -> (Option<Device>, bool) {
     (dev, powered)
 }
 
-/// Ask BlueZ for the connected AirPods. Returns (device, adapter powered).
-pub fn find_airpods(prefer: Option<&str>) -> (Option<Device>, bool) {
+/// BlueZ's objects, as `GetManagedObjects` returns them.
+fn managed_objects() -> Option<Value> {
     let out = util::run(
         "busctl",
         &[
@@ -93,15 +96,90 @@ pub fn find_airpods(prefer: Option<&str>) -> (Option<Device>, bool) {
             "GetManagedObjects",
         ],
         Duration::from_secs(5),
-    );
-    let Ok(out) = out else { return (None, false) };
+    )
+    .ok()?;
     if !out.success {
-        return (None, false);
+        return None;
     }
-    let Ok(reply) = serde_json::from_str::<Value>(&out.stdout) else { return (None, false) };
-    match reply.get("data").and_then(|d| d.get(0)) {
-        Some(objects) => pick(objects, prefer),
+    let reply = serde_json::from_str::<Value>(&out.stdout).ok()?;
+    reply.get("data").and_then(|d| d.get(0)).cloned()
+}
+
+/// Ask BlueZ for the connected AirPods. Returns (device, adapter powered).
+pub fn find_airpods(prefer: Option<&str>) -> (Option<Device>, bool) {
+    match managed_objects() {
+        Some(objects) => pick(&objects, prefer),
         None => (None, false),
+    }
+}
+
+/// The object paths of the devices with this address (one per adapter).
+fn device_paths(objects: &Value, address: &str) -> Vec<String> {
+    let Some(objects) = objects.as_object() else { return Vec::new() };
+    objects
+        .iter()
+        .filter(|(_, ifaces)| {
+            ifaces
+                .get("org.bluez.Device1")
+                .and_then(|d| prop(d, "Address").as_str())
+                .is_some_and(|a| a.eq_ignore_ascii_case(address))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Show the AirPods under `name` on this computer now. BlueZ only reads the
+/// new name from the AirPods when it next asks for it.
+pub fn set_alias(address: &str, name: &str) -> bool {
+    let Some(objects) = managed_objects() else { return false };
+    let paths = device_paths(&objects, address);
+    let mut ok = !paths.is_empty();
+    for path in paths {
+        let out = util::run(
+            "busctl",
+            // "--": a name may start with a hyphen.
+            &["--system", "set-property", "--", "org.bluez", &path, "org.bluez.Device1", "Alias", "s", name],
+            Duration::from_secs(5),
+        );
+        ok &= out.is_ok_and(|o| o.success);
+    }
+    ok
+}
+
+/// Sets BlueZ aliases on a thread of its own, one at a time, since BlueZ
+/// can be slow. For each address the newest name wins over one still
+/// waiting.
+pub struct Aliases {
+    pending: Arc<(Mutex<HashMap<String, String>>, Condvar)>,
+}
+
+impl Aliases {
+    pub fn spawn(set: fn(&str, &str) -> bool) -> Self {
+        let pending: Arc<(Mutex<HashMap<String, String>>, Condvar)> = Default::default();
+        let p = pending.clone();
+        let _ = thread::Builder::new().name("alias".into()).spawn(move || {
+            loop {
+                let (address, name) = {
+                    let (lock, ready) = &*p;
+                    let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while jobs.is_empty() {
+                        jobs = ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let address = jobs.keys().next().cloned().unwrap();
+                    jobs.remove_entry(&address).unwrap()
+                };
+                if !set(&address, &name) {
+                    log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
+                }
+            }
+        });
+        Aliases { pending }
+    }
+
+    pub fn queue(&self, address: &str, name: &str) {
+        let (lock, ready) = &*self.pending;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).insert(address.to_string(), name.to_string());
+        ready.notify_one();
     }
 }
 
@@ -165,6 +243,22 @@ mod tests {
         let o =
             objects(vec![("/d/mouse", device("44:44:44:44:44:44", true, &[], "bluetooth:v004cp0269", "Mouse"))], false);
         assert_eq!(pick(&o, None), (None, false));
+    }
+
+    #[test]
+    fn finds_the_device_paths_for_an_address() {
+        let o = objects(
+            vec![
+                ("/org/bluez/hci0/dev_74_77_86_2D_57_28", device("74:77:86:2D:57:28", true, &[], "", "Pods")),
+                ("/org/bluez/hci1/dev_74_77_86_2D_57_28", device("74:77:86:2D:57:28", false, &[], "", "Pods")),
+                ("/org/bluez/hci0/dev_11_11_11_11_11_11", device("11:11:11:11:11:11", true, &[], "", "Keys")),
+            ],
+            true,
+        );
+        let mut paths = device_paths(&o, "74:77:86:2d:57:28");
+        paths.sort();
+        assert_eq!(paths, ["/org/bluez/hci0/dev_74_77_86_2D_57_28", "/org/bluez/hci1/dev_74_77_86_2D_57_28"]);
+        assert!(device_paths(&o, "99:99:99:99:99:99").is_empty());
     }
 
     #[test]

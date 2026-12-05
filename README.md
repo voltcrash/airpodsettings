@@ -3,7 +3,7 @@
 Control AirPods from the Noctalia bar on Linux: battery, listening mode (Off,
 Transparency, Adaptive, Noise Cancellation), adaptive strength, Conversation
 Awareness, Personalized Volume, press-and-hold cycle, volume swipe, sleep
-detection, press speed and more. It also keeps the AirPods in high-quality
+detection, press speed, renaming and more. It also keeps the AirPods in high-quality
 audio while an app uses the mic (see [Audio quality and the mic](#audio-quality-and-the-mic)).
 
 No build step, no root, no BlueZ config changes. Needs a running BlueZ and
@@ -57,6 +57,7 @@ noctalia msg plugin oltt/airpods-control:service all set conversation_awareness 
 noctalia msg plugin oltt/airpods-control:service all toggle-panel
 noctalia msg plugin oltt/airpods-control:service all audio keep_quality on
 noctalia msg plugin oltt/airpods-control:service all audio profile headset   # a2dp|headset
+noctalia msg plugin oltt/airpods-control:service all rename Desk Pods          # up to 32 bytes
 ```
 
 - The helper is also a CLI while the plugin is running:
