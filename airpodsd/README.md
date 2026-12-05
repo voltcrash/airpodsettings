@@ -40,6 +40,7 @@ need glibc 2.34 or newer and PipeWire's `libpipewire-0.3.so.0` at runtime.
 | `l2cap.rs` | The Bluetooth L2CAP socket |
 | `bluez.rs` | Finding the AirPods through BlueZ (`busctl`) |
 | `ble.rs` | The case battery from the AirPods' Bluetooth LE broadcasts, and the thread that scans for them over D-Bus |
+| `provider.rs` | The BlueZ battery provider that shows the AirPods' battery to the rest of the system |
 | `pw.rs` | The PipeWire thread that mirrors the graph |
 | `audio.rs` | Profile, codec, mic and recording apps from that graph; `wpctl` calls |
 | `daemon.rs` | The poll loop, the control socket and every command |

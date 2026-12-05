@@ -23,7 +23,9 @@ AirPods ──L2CAP PSM 0x1001 (AAP)──> bin/airpodsd ──JSON lines──>
   via BlueZ, opens Apple's accessory protocol channel, decodes battery, ear
   detection, metadata and control settings, and sends setting changes. It
   also watches PipeWire for the audio card and, while a bud is in the case,
-  the AirPods' Bluetooth LE broadcasts for the case battery. It's written in
+  the AirPods' Bluetooth LE broadcasts for the case battery. It hands the
+  battery level to BlueZ as a battery provider, so the rest of the system
+  (Bluetooth menus, UPower) shows it too. It's written in
   Rust and uses about 2 MB of memory of its own; the source is in
   [`airpodsd/`](airpodsd/).
 - The plugin service starts it with `runStream`, restarts it if it goes quiet,

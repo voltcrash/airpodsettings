@@ -144,9 +144,9 @@ pub fn lock(scan: &Shared) -> MutexGuard<'_, Scan> {
     scan.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const BLUEZ: &str = "org.bluez";
-const TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY: Duration = Duration::from_secs(5);
+pub const BLUEZ: &str = "org.bluez";
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+pub const RETRY: Duration = Duration::from_secs(5);
 /// Ask BlueZ to scan again this often, in case it restarted and forgot.
 const RESCAN: Duration = Duration::from_secs(30);
 /// Stops to try, RETRY apart, before leaving the bus instead: BlueZ ends the
@@ -189,9 +189,9 @@ fn poke(wake: &OwnedFd) {
     let _ = unsafe { libc::write(wake.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
 }
 
-/// The adapter the AirPods are connected through. Pairs known to several
-/// adapters use the one they're connected on.
-fn adapter_for(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::Error> {
+/// The AirPods' BlueZ object. Pairs known to several adapters use the one
+/// they're connected on.
+pub fn device_path(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::Error> {
     let root = Proxy::new(BLUEZ, "/", TIMEOUT, conn);
     let mut known = None;
     for (path, ifaces) in root.get_managed_objects()? {
@@ -199,14 +199,22 @@ fn adapter_for(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::
         if !dev.get("Address").and_then(|a| a.0.as_str()).is_some_and(|a| a.eq_ignore_ascii_case(address)) {
             continue;
         }
-        let Some((adapter, _)) = path.rsplit_once("/dev_") else { continue };
-        let adapter = Path::from(adapter.to_string());
         if dev.get("Connected").and_then(|c| c.0.as_u64()) == Some(1) {
-            return Ok(adapter);
+            return Ok(path);
         }
-        known.get_or_insert(adapter);
+        known.get_or_insert(path);
     }
     known.ok_or_else(|| dbus::Error::new_failed("the AirPods are not known to BlueZ"))
+}
+
+/// The adapter a device object belongs to.
+pub fn adapter_of(device: &Path<'static>) -> Option<Path<'static>> {
+    device.rsplit_once("/dev_").map(|(adapter, _)| Path::from(adapter.to_string()))
+}
+
+/// The adapter the AirPods are connected through.
+fn adapter_for(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::Error> {
+    adapter_of(&device_path(conn, address)?).ok_or_else(|| dbus::Error::new_failed("not a BlueZ device"))
 }
 
 fn start_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Error> {
