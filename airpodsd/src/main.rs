@@ -2,11 +2,14 @@
 
 mod audio;
 mod bluez;
+mod client;
 mod daemon;
 mod l2cap;
 mod proto;
 mod pw;
 mod util;
+
+use std::sync::{Arc, Mutex};
 
 const HELP: &str = "\
 airpodsd - talk to AirPods over Apple's accessory protocol (AAP) on Linux.
@@ -39,6 +42,48 @@ The protocol is documented by the LibrePods project
 used here; no LibrePods code is included.
 ";
 
+fn run_daemon(argv: &[String]) -> i32 {
+    let prefer = argv.iter().position(|a| a == "--address").and_then(|i| argv.get(i + 1)).cloned();
+    let signals = match daemon::catch_signals() {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            util::log!("could not catch signals: {e}");
+            None
+        }
+    };
+    daemon::die_with_parent();
+    let graph = Arc::new(Mutex::new(audio::Graph::default()));
+    let wake = match daemon::pipe() {
+        Ok((rx, tx)) => {
+            pw::spawn(graph.clone(), tx);
+            Some(rx)
+        }
+        Err(e) => {
+            util::log!("could not start the PipeWire watcher: {e}");
+            None
+        }
+    };
+    match daemon::Daemon::new(prefer, graph, wake, signals) {
+        Ok(mut d) => {
+            d.run();
+            0
+        }
+        Err(e) => {
+            util::log!("could not listen on {}: {}", util::socket_path().display(), util::os_error_text(&e));
+            1
+        }
+    }
+}
+
 fn main() {
-    println!("{HELP}");
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let code = match argv.first().map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => {
+            println!("{HELP}");
+            0
+        }
+        Some("daemon") => run_daemon(&argv),
+        Some(cmd) => client::client(cmd, &argv[1..]),
+    };
+    std::process::exit(code);
 }
