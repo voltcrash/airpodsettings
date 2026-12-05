@@ -114,6 +114,10 @@ pub struct Daemon {
     pub wpctl: String,
     pub find: Finder,
     pub alias: Aliaser,
+    /// A rename here still has to reach BlueZ.
+    alias_due: bool,
+    /// The last name given to BlueZ (or tried).
+    alias_tried: Option<String>,
     pub out: Box<dyn Write + Send>,
     /// Shared with the broadcast scanner (ble.rs).
     pub scan: ble::Shared,
@@ -158,6 +162,8 @@ impl Daemon {
             wpctl: "wpctl".into(),
             find: bluez::find_airpods,
             alias: bluez::set_alias,
+            alias_due: false,
+            alias_tried: None,
             out: Box::new(io::stdout()),
             scan: Default::default(),
             case_seen: None,
@@ -271,6 +277,25 @@ impl Daemon {
         let changed = scan.case != self.case_seen;
         self.case_seen = scan.case;
         changed
+    }
+
+    /// Keep the name BlueZ shows in step with the AirPods' own: after a
+    /// rename here, and when they report a new name given elsewhere (on an
+    /// iPhone) in place of one we set. Each name is tried once.
+    fn sync_alias(&mut self) {
+        let Some(s) = self.session.as_ref().filter(|s| s.sock.is_some()) else { return };
+        let Some(name) = s.reported_name() else { return };
+        let due = std::mem::take(&mut self.alias_due) || s.given_alias().is_some_and(|given| given != name);
+        if !due || self.alias_tried.as_deref() == Some(name) {
+            return;
+        }
+        let (address, name) = (s.dev.address.clone(), name.to_string());
+        self.alias_tried = Some(name.clone());
+        if (self.alias)(&address, &name) {
+            self.session.as_mut().unwrap().note_alias(&name);
+        } else {
+            log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
+        }
     }
 
     /// Fill in the case battery from the broadcasts when the AAP report
@@ -480,9 +505,8 @@ impl Daemon {
         let session = self.session.as_mut().unwrap();
         let name = session.rename(&args.join(" "))?;
         session.dev.name = name.clone();
-        if !(self.alias)(&session.dev.address, &name) {
-            log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
-        }
+        // BlueZ can be slow: its name follows after the reply (sync_alias).
+        self.alias_due = true;
         Ok(json!({"ok": true, "changed": true, "name": name}))
     }
 
@@ -552,6 +576,7 @@ impl Daemon {
         if self.sync_scan() {
             self.emit(false);
         }
+        self.sync_alias();
         if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
             self.emit(true); // heartbeat: lets the shell notice a dead helper
         }
@@ -858,11 +883,25 @@ mod tests {
                 json!({"ok": true, "changed": true, "name": "Desk Pods"})
             );
             assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
-            assert_eq!(*ALIASES.lock().unwrap(), [("74:77:86:2D:57:28".to_string(), "Desk Pods".to_string())]);
+            assert!(ALIASES.lock().unwrap().is_empty(), "BlueZ waits until after the reply");
+            d.step();
+            let pods = |name: &str| ("74:77:86:2D:57:28".to_string(), name.to_string());
+            assert_eq!(*ALIASES.lock().unwrap(), [pods("Desk Pods")]);
             assert_eq!(d.state()["name"], "Desk Pods");
             assert_eq!(d.command("rename", &[])["error"], "usage: rename <name>");
             assert_eq!(d.command("rename", &args(&[&"x".repeat(33)]))["error"], "the name can be at most 32 bytes");
+            d.step();
             assert_eq!(ALIASES.lock().unwrap().len(), 1, "no alias for a refused name");
+
+            // Renamed on an iPhone: the AirPods report it, and BlueZ follows.
+            let mut p = b"\x04\x00\x04\x00\x1d\x00\x00\x00\x00\x00\x00\x00".to_vec();
+            p.extend_from_slice(b"Travel Pods\0A3063\0");
+            unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
+            d.step();
+            d.step();
+            assert_eq!(*ALIASES.lock().unwrap(), [pods("Desk Pods"), pods("Travel Pods")]);
+            d.step();
+            assert_eq!(ALIASES.lock().unwrap().len(), 2, "once per name");
         });
     }
 

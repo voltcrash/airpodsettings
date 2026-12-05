@@ -505,6 +505,20 @@ impl Session {
         Ok(next.to_string())
     }
 
+    /// The AirPods' own name (from their metadata, or just given to them).
+    pub fn reported_name(&self) -> Option<&str> {
+        self.meta("name")
+    }
+
+    /// The name we last set as BlueZ's alias for these AirPods.
+    pub fn given_alias(&self) -> Option<&str> {
+        self.remembered.get("alias").and_then(Value::as_str)
+    }
+
+    pub fn note_alias(&mut self, name: &str) {
+        self.remember("alias", Value::from(name));
+    }
+
     fn remember(&mut self, key: &str, value: Value) {
         self.remembered.insert(key.to_string(), value);
         save_remembered(&self.dev.address, &self.remembered);
