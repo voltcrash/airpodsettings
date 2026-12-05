@@ -81,6 +81,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "ear_detection", id: 0x0A, kind: Kind::Bool },
     Setting { name: "in_case_tone", id: 0x31, kind: Kind::Bool },
     Setting { name: "mic_mode", id: 0x01, kind: Kind::Enum(&["automatic", "right", "left"]) },
+    Setting { name: "charge_limit", id: 0x3B, kind: Kind::Bool },
 ];
 
 /// Settings the device accepts but does not always report back on connect.
@@ -981,6 +982,20 @@ pub(crate) mod tests {
             let st = s.settings();
             assert_eq!(st["adaptive_strength"], 100);
             assert_eq!(st["press_speed"], "slowest");
+        });
+    }
+
+    #[test]
+    fn optimized_charge_limit() {
+        with_state_dir(|_| {
+            let (mut s, peer) = connected();
+            // As AirPods Pro 3 report it on connect.
+            assert!(s.handle(&pkt("04000400 0900 3b 01000000")));
+            assert_eq!(s.settings()["charge_limit"], true);
+            assert_eq!(s.snapshot()["supported"], json!(["charge_limit"]));
+            s.set("charge_limit", "off").unwrap();
+            assert_eq!(sent(&peer), ["0400040009003b".to_owned() + "02000000"]);
+            assert_eq!(s.settings()["charge_limit"], false);
         });
     }
 

@@ -119,7 +119,7 @@ local function batteryTile(labelKey, glyph, p, where)
 	})
 end
 
-local function batterySection()
+local function batteryTiles()
 	local ear = state.ear or {}
 	local single = common.pod(state, "single")
 	if single then
@@ -129,6 +129,17 @@ local function batterySection()
 		batteryTile("battery.left", "device-airpods", common.pod(state, "left"), ear.left),
 		batteryTile("battery.right", "device-airpods", common.pod(state, "right"), ear.right),
 		batteryTile("battery.case", "device-airpods-case", common.pod(state, "case"), nil),
+	})
+end
+
+local function batterySection()
+	local tiles = batteryTiles()
+	if not common.supports(state, "charge_limit") then
+		return tiles
+	end
+	return ui.column({ gap = 8 }, {
+		tiles,
+		card({ toggleRow("charge_limit", "settings_ui.charge_limit", "settings_ui.charge_limit_caption") }),
 	})
 end
 
