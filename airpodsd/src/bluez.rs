@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::proto::{AAP_UUID, APPLE_VENDOR, Device, product, save_alias};
+use crate::proto::{AAP_UUID, APPLE_VENDOR, Device, product};
 use crate::util::{self, log};
 
 /// Python truthiness of a decoded JSON value.
@@ -148,8 +148,7 @@ pub fn set_alias(address: &str, name: &str) -> bool {
 
 /// Sets BlueZ aliases on a thread of its own, one at a time, since BlueZ
 /// can be slow. For each address the newest name wins over one still
-/// waiting. A name BlueZ took is saved, so later connections know BlueZ
-/// shows it because of us.
+/// waiting.
 pub struct Aliases {
     pending: Arc<(Mutex<HashMap<String, String>>, Condvar)>,
 }
@@ -169,9 +168,7 @@ impl Aliases {
                     let address = jobs.keys().next().cloned().unwrap();
                     jobs.remove_entry(&address).unwrap()
                 };
-                if set(&address, &name) {
-                    save_alias(&address, &name);
-                } else {
+                if !set(&address, &name) {
                     log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
                 }
             }

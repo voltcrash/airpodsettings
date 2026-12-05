@@ -176,8 +176,10 @@ pub struct Session {
     /// The name given on this connection. It wins over metadata, which may
     /// have been sent before the rename.
     renamed: Option<String>,
-    /// The name BlueZ took as its alias from us, if any (bluez::Aliases).
-    pub given_alias: Option<String>,
+    /// Whether we ever gave BlueZ an alias for these AirPods.
+    pub alias_ours: bool,
+    /// The name BlueZ showed when this connection started.
+    pub shown_name: String,
     /// The name last handed to BlueZ on this connection.
     pub alias_asked: Option<String>,
     speaking: bool,
@@ -188,7 +190,8 @@ pub struct Session {
 
 impl Session {
     pub fn new(dev: Device) -> Session {
-        let given_alias = load_alias(&dev.address);
+        let alias_ours = load_alias(&dev.address).is_some();
+        let shown_name = dev.name.clone();
         let remembered = load_remembered(&dev.address);
         let keys = load_keys(&dev.address);
         Session {
@@ -201,7 +204,8 @@ impl Session {
             ear: (Value::Null, Value::Null),
             meta: Vec::new(),
             renamed: None,
-            given_alias,
+            alias_ours,
+            shown_name,
             alias_asked: None,
             speaking: false,
             remembered,
@@ -649,7 +653,7 @@ fn alias_path(address: &str) -> PathBuf {
     util::state_dir().join(format!("{}.alias", address.replace(':', "").to_lowercase()))
 }
 
-/// The name we last gave BlueZ as the AirPods' alias.
+/// The name we last asked BlueZ to show for the AirPods.
 pub fn load_alias(address: &str) -> Option<String> {
     fs::read_to_string(alias_path(address)).ok().filter(|n| !n.is_empty())
 }

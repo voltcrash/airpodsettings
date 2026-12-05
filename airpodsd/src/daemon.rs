@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::audio;
 use crate::ble;
 use crate::bluez;
-use crate::proto::{Device, Error, HDR, Session};
+use crate::proto::{self, Device, Error, HDR, Session};
 use crate::pw::Shared;
 use crate::util::{self, log};
 
@@ -271,13 +271,14 @@ impl Daemon {
         changed
     }
 
-    /// Follow a name the AirPods were given elsewhere (on an iPhone) when
-    /// BlueZ shows one we gave it: otherwise our alias would hide the new
-    /// name. Each name is queued once.
+    /// Once we have given BlueZ an alias for these AirPods, keep it in step
+    /// with their own name: a name given elsewhere (on an iPhone), or ours
+    /// when BlueZ missed it (a failed write, or the helper quit first).
+    /// Asked once per connection and name.
     fn sync_alias(&mut self) {
         let Some(s) = self.session.as_mut().filter(|s| s.sock.is_some()) else { return };
         let Some(name) = s.reported_name().map(str::to_string) else { return };
-        if s.given_alias.as_deref().is_none_or(|given| given == name) || s.alias_asked.as_ref() == Some(&name) {
+        if !s.alias_ours || s.shown_name == name || s.alias_asked.as_ref() == Some(&name) {
             return;
         }
         self.aliases.queue(&s.dev.address, &name);
@@ -492,6 +493,8 @@ impl Daemon {
         let name = session.rename(&args.join(" "))?;
         session.dev.name = name.clone();
         // BlueZ shows the new name too; Aliases asks it off the loop.
+        proto::save_alias(&session.dev.address, &name);
+        session.alias_ours = true;
         self.aliases.queue(&session.dev.address, &name);
         session.alias_asked = Some(name.clone());
         Ok(json!({"ok": true, "changed": true, "name": name}))
@@ -889,12 +892,8 @@ mod tests {
                 json!({"ok": true, "changed": true, "name": "Desk Pods"})
             );
             assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
+            assert_eq!(proto::load_alias("74:77:86:2D:57:28").as_deref(), Some("Desk Pods"), "noted when asked");
             assert_eq!(aliases(1), [pods("Desk Pods")]);
-            assert_eq!(
-                proto::load_alias("74:77:86:2D:57:28").as_deref(),
-                Some("Desk Pods"),
-                "saved once BlueZ took it"
-            );
             assert_eq!(d.state()["name"], "Desk Pods");
             assert_eq!(d.command("rename", &[])["error"], "usage: rename <name>");
             assert_eq!(d.command("rename", &args(&[&"x".repeat(33)]))["error"], "the name can be at most 32 bytes");
@@ -915,14 +914,15 @@ mod tests {
             assert_eq!(aliases(2).len(), 1);
 
             // Renamed on an iPhone: the next connection reports it, and BlueZ follows.
-            let reconnect = |d: &mut Daemon| {
-                let mut s = Session::new(pods_device());
+            // `shown`: the name BlueZ shows when the connection starts.
+            let reconnect = |d: &mut Daemon, shown: &str| {
+                let mut s = Session::new(Device { name: shown.into(), ..pods_device() });
                 let (a, b) = seqpacket_pair();
                 s.sock = Some(a);
                 d.session = Some(s);
                 b
             };
-            let peer = reconnect(&mut d);
+            let peer = reconnect(&mut d, "Desk Pods");
             meta(&peer, "Travel Pods");
             d.step();
             d.step();
@@ -930,16 +930,22 @@ mod tests {
             d.step();
             assert_eq!(aliases(3).len(), 2, "once per name");
 
-            // BlueZ refuses: the name isn't saved as given, so it's tried again later.
+            // BlueZ already shows their name: nothing to do.
             ALIASES.lock().unwrap().clear();
+            let peer = reconnect(&mut d, "Travel Pods");
+            meta(&peer, "Travel Pods");
+            d.step();
+            d.step();
+            assert!(aliases(0).is_empty());
+
+            // BlueZ refuses: the next connection, still showing the old name, tries again.
             d.command("rename", &args(&["Fail Pods"]));
             assert_eq!(aliases(1), [pods("Fail Pods")]);
-            assert_eq!(proto::load_alias("74:77:86:2D:57:28").as_deref(), Some("Travel Pods"));
-            let peer = reconnect(&mut d);
+            let peer = reconnect(&mut d, "Travel Pods");
             meta(&peer, "Fail Pods");
             d.step();
             d.step();
-            assert_eq!(aliases(2).len(), 2, "a new connection tries the name again");
+            assert_eq!(aliases(2), [pods("Fail Pods"), pods("Fail Pods")]);
         });
     }
 
