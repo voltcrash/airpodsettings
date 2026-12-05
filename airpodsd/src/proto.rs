@@ -89,8 +89,9 @@ pub const SETTINGS: &[Setting] = &[
 /// with the last value we set (or Apple's default) marked as assumed.
 pub const ALWAYS_OFFERED: [&str; 5] = ["listening_cycle", "allow_off", "ear_detection", "mic_mode", "in_case_tone"];
 
-/// AirPods whose charging case has a speaker (for its sounds).
-const CASE_SPEAKER: [u16; 5] = [0x2014, 0x2024, 0x2027, 0x2019, 0x201B];
+/// AirPods whose charging case has a speaker (for its sounds). The standard
+/// AirPods 4 case has none.
+const CASE_SPEAKER: [u16; 4] = [0x2014, 0x2024, 0x2027, 0x201B];
 
 /// Modalias product ids -> marketing names and traits.
 pub const PRODUCTS: &[(u16, &str, &str)] = &[
@@ -605,11 +606,13 @@ impl Session {
                 continue;
             }
             supported.push(name.to_string());
+            // Assumed until the AirPods report it, even after we set it here:
+            // they may not have applied the write.
             if !settings.contains_key(name) {
                 let value = self.remembered.get(name).cloned().unwrap_or_else(|| self.default_value(name));
                 settings.insert(name.to_string(), value);
-                assumed.push(name.to_string());
             }
+            assumed.push(name.to_string());
         }
         supported.sort();
         assumed.sort();
@@ -1097,7 +1100,7 @@ pub(crate) mod tests {
             s.handle(&pkt("04000400 0900 0d 02000000"));
             // AirPods Max: no microphone choice, no case speaker.
             assert_eq!(s.snapshot()["supported"], json!(["allow_off", "ear_detection", "listening_cycle", "listening_mode"]));
-            let buds = Device { product: 0x2013, ..pods() };
+            let buds = Device { product: 0x2019, ..pods() };
             let mut s = Session::new(buds);
             s.handle(&pkt("04000400 0900 0d 02000000"));
             assert_eq!(
@@ -1106,8 +1109,16 @@ pub(crate) mod tests {
             );
             // A value we set survives into the next session, still assumed.
             let (mut s, _peer) = connected();
+            s.handle(&pkt("04000400 0900 0d 02000000"));
             s.set("ear_detection", "off").unwrap();
             s.set("mic_mode", "left").unwrap();
+            // Set here but not echoed back: still assumed.
+            let snap = s.snapshot();
+            assert_eq!(snap["settings"]["mic_mode"], "left");
+            assert_eq!(snap["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
+            // Echoed back: confirmed.
+            s.handle(&pkt("04000400 0900 01 02000000"));
+            assert_eq!(s.snapshot()["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle"]));
             let mut again = Session::new(pods());
             again.handle(&pkt("04000400 0900 0d 02000000"));
             let snap = again.snapshot();
