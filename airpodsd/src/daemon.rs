@@ -16,6 +16,7 @@ use crate::audio;
 use crate::ble;
 use crate::bluez;
 use crate::proto::{self, Device, Error, HDR, Session};
+use crate::provider;
 use crate::pw::Shared;
 use crate::util::{self, log};
 
@@ -115,6 +116,8 @@ pub struct Daemon {
     pub out: Box<dyn Write + Send>,
     /// Shared with the broadcast scanner (ble.rs).
     pub scan: ble::Shared,
+    /// Shared with the battery provider (provider.rs).
+    pub battery: provider::Shared,
     /// The last case reading from the broadcasts, and which AirPods it's for.
     case_seen: Option<(ble::CaseReading, Instant)>,
     case_for: Option<String>,
@@ -158,6 +161,7 @@ impl Daemon {
             aliases: bluez::Aliases::spawn(bluez::set_alias),
             out: Box::new(io::stdout()),
             scan: Default::default(),
+            battery: Default::default(),
             case_seen: None,
             case_for: None,
         })
@@ -283,6 +287,16 @@ impl Daemon {
         }
         self.aliases.queue(&s.dev.address, &name);
         s.alias_asked = Some(name);
+    }
+
+    /// Show the connected AirPods' battery to the system.
+    fn sync_battery(&self) {
+        let want = self
+            .session
+            .as_ref()
+            .filter(|s| s.sock.is_some())
+            .and_then(|s| Some((s.dev.address.clone(), s.lowest_level()?)));
+        provider::set(&self.battery, want);
     }
 
     /// Fill in the case battery from the broadcasts when the AAP report
@@ -567,6 +581,7 @@ impl Daemon {
             self.emit(false);
         }
         self.sync_alias();
+        self.sync_battery();
         if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
             self.emit(true); // heartbeat: lets the shell notice a dead helper
         }
@@ -1136,6 +1151,33 @@ mod tests {
             d.step();
             d.sync_scan();
             assert_eq!(ble::lock(&d.scan).want, None);
+        });
+    }
+
+    #[test]
+    fn the_system_gets_the_lowest_bud_level() {
+        with_state_dir(|dir| {
+            let (mut d, _out, peer) = daemon(dir, shared(Default::default()));
+            d.step();
+            assert_eq!(*d.battery.lock().unwrap(), None, "no battery report yet");
+            // Right 90%, left 78%, case 64%.
+            let p: Vec<u8> = (0..44)
+                .step_by(2)
+                .map(|i| {
+                    u8::from_str_radix(
+                        &"040004000400030201 5a0201 04014e0201 0801400201".replace(' ', "")[i..i + 2],
+                        16,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
+            d.step();
+            d.step();
+            assert_eq!(*d.battery.lock().unwrap(), Some(("74:77:86:2D:57:28".to_string(), 78)));
+            d.drop_session("gone");
+            d.step();
+            assert_eq!(*d.battery.lock().unwrap(), None, "disconnected: nothing to show");
         });
     }
 

@@ -7,6 +7,7 @@ mod client;
 mod daemon;
 mod l2cap;
 mod proto;
+mod provider;
 mod pw;
 mod util;
 
@@ -58,6 +59,8 @@ fn run_daemon(argv: &[String]) -> i32 {
     daemon::die_with_parent();
     let graph = Arc::new(Mutex::new(audio::Graph::default()));
     let scan = ble::Shared::default();
+    let battery = provider::Shared::default();
+    provider::spawn(battery.clone());
     let wake = match daemon::pipe() {
         Ok((rx, tx)) => {
             match tx.try_clone() {
@@ -75,6 +78,7 @@ fn run_daemon(argv: &[String]) -> i32 {
     match daemon::Daemon::new(prefer, graph, wake, signals) {
         Ok(mut d) => {
             d.scan = scan;
+            d.battery = battery;
             d.run();
             0
         }
