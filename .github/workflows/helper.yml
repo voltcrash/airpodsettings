@@ -45,6 +45,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libclang-dev clang pkg-config pipewire
 
+      - name: Use PipeWire 1.0 headers over 22.04's library
+        # 22.04's PipeWire 0.3.48 headers are too old for the Rust bindings.
+        # Compile against 24.04's headers but keep linking against 22.04's
+        # libpipewire, so a function missing there fails the link here
+        # instead of on a user's machine.
+        working-directory: .
+        run: |
+          case "$(dpkg --print-architecture)" in
+            amd64) mirror=http://archive.ubuntu.com/ubuntu ;;
+            *) mirror=http://ports.ubuntu.com/ubuntu-ports ;;
+          esac
+          d="$RUNNER_TEMP/noble"
+          mkdir -p "$d/lists/partial" "$d/cache/archives/partial" "$d/debs"
+          echo "deb $mirror noble main universe" > "$d/noble.list"
+          opts="-o Dir::Etc::SourceList=$d/noble.list -o Dir::Etc::SourceParts=/dev/null -o Dir::State::Lists=$d/lists -o Dir::Cache=$d/cache"
+          sudo apt-get $opts update -qq
+          (cd "$d/debs" && apt-get $opts download libpipewire-0.3-dev libspa-0.2-dev)
+          root="$RUNNER_TEMP/pw-headers"
+          for deb in "$d"/debs/*.deb; do dpkg-deb -x "$deb" "$root"; done
+          pc=$(dirname "$(find "$root" -name libpipewire-0.3.pc)")
+          sed -i "s|^includedir=.*|includedir=$root/usr/include|" "$pc"/*.pc
+          echo "PKG_CONFIG_PATH=$pc" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH=$pc pkg-config --modversion --cflags --libs libpipewire-0.3
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
