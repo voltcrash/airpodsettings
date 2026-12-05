@@ -149,6 +149,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(5);
 /// Ask BlueZ to scan again this often, in case it restarted and forgot.
 const RESCAN: Duration = Duration::from_secs(30);
+/// Stops to try, RETRY apart, before leaving the bus instead: BlueZ ends the
+/// discovery of a client that goes away.
+const STOP_TRIES: u32 = 3;
 
 /// Apple's manufacturer data out of a Device1 `ManufacturerData` value
 /// (a{qv}, the v holding ay).
@@ -271,6 +274,9 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
     let mut started: Vec<Path<'static>> = Vec::new();
     let mut announced = false;
     let mut next_start = Instant::now();
+    // When to try stopping again, after a stop that has to be repeated.
+    let mut next_stop = Instant::now();
+    let mut stop_tries = 0;
     loop {
         let want = lock(scan).want.as_ref().map(|(_, address)| address.clone());
         match want {
@@ -289,6 +295,7 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
                                     announced = true;
                                 }
                                 next_start = Instant::now() + RESCAN;
+                                stop_tries = 0;
                             }
                             Err(e) => log!(
                                 "could not scan for the AirPods' broadcasts: {}",
@@ -301,10 +308,19 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
                     }
                 }
             }
-            None if !started.is_empty() => {
+            None if !started.is_empty() && Instant::now() >= next_stop => {
                 stop_others(&conn, &mut started, None);
                 announced = false;
                 next_start = Instant::now();
+                if started.is_empty() {
+                    stop_tries = 0;
+                } else {
+                    stop_tries += 1;
+                    if stop_tries >= STOP_TRIES {
+                        return Err(dbus::Error::new_failed("BlueZ would not stop scanning; leaving the bus stops it"));
+                    }
+                    next_stop = Instant::now() + RETRY;
+                }
             }
             _ => {}
         }
@@ -319,7 +335,7 @@ pub fn spawn(scan: Shared, wake: OwnedFd) {
     let _ = thread::Builder::new().name("ble".into()).spawn(move || {
         loop {
             if let Err(e) = run(&scan, &wake) {
-                log!("lost the system bus: {}", e.message().unwrap_or("unknown error"));
+                log!("broadcast scanner: {}", e.message().unwrap_or("lost the system bus"));
             }
             thread::sleep(RETRY);
         }
