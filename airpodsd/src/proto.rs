@@ -350,7 +350,8 @@ impl Session {
         let mut start = 6;
         if payload.len() <= start || payload[start] < 32 {
             start = 0;
-            while start < payload.len() && !(32..127).contains(&payload[start]) {
+            // Printable ASCII, or the lead byte of a longer UTF-8 character.
+            while start < payload.len() && !matches!(payload[start], 32..=126 | 0xC2..=0xF4) {
                 start += 1;
             }
         }
@@ -873,6 +874,13 @@ pub(crate) mod tests {
             assert_eq!(s.snapshot()["name"], "Pods");
             assert_eq!(s.snapshot()["model"], "M1");
             assert_eq!(s.snapshot()["firmware"], "");
+            // A name that isn't ASCII, in either layout.
+            for header in ["04000400 1d00 000000000000", "04000400 1d00 010203040506"] {
+                let mut p = pkt(header);
+                p.extend_from_slice("音楽\0A3063\0".as_bytes());
+                s.handle(&p);
+                assert_eq!(s.snapshot()["name"], "音楽", "{header}");
+            }
         });
     }
 
