@@ -56,8 +56,13 @@ fn run_daemon(argv: &[String]) -> i32 {
     };
     daemon::die_with_parent();
     let graph = Arc::new(Mutex::new(audio::Graph::default()));
+    let scan = ble::Shared::default();
     let wake = match daemon::pipe() {
         Ok((rx, tx)) => {
+            match tx.try_clone() {
+                Ok(tx) => ble::spawn(scan.clone(), tx),
+                Err(e) => util::log!("could not start the broadcast scanner: {e}"),
+            }
             pw::spawn(graph.clone(), tx);
             Some(rx)
         }
@@ -68,6 +73,7 @@ fn run_daemon(argv: &[String]) -> i32 {
     };
     match daemon::Daemon::new(prefer, graph, wake, signals) {
         Ok(mut d) => {
+            d.scan = scan;
             d.run();
             0
         }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::audio;
+use crate::ble;
 use crate::bluez;
 use crate::proto::{Device, Error, HDR, Session};
 use crate::pw::Shared;
@@ -30,6 +31,8 @@ pub const PROBE_IDLE: Duration = Duration::from_secs(10);
 /// How long to wait for an answer before trying harder.
 pub const PROBE_WAIT: Duration = Duration::from_secs(3);
 const SCHEMA: u32 = 1;
+/// A case reading older than this is shown as the last known level.
+pub const CASE_FRESH: Duration = Duration::from_secs(30);
 
 pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
 
@@ -109,6 +112,11 @@ pub struct Daemon {
     pub wpctl: String,
     pub find: Finder,
     pub out: Box<dyn Write + Send>,
+    /// Shared with the broadcast scanner (ble.rs).
+    pub scan: ble::Shared,
+    /// The last case reading from the broadcasts, and which AirPods it's for.
+    case_seen: Option<(ble::CaseReading, Instant)>,
+    case_for: Option<String>,
 }
 
 impl Daemon {
@@ -147,6 +155,9 @@ impl Daemon {
             wpctl: "wpctl".into(),
             find: bluez::find_airpods,
             out: Box::new(io::stdout()),
+            scan: Default::default(),
+            case_seen: None,
+            case_for: None,
         })
     }
 
@@ -162,6 +173,7 @@ impl Daemon {
         match &self.session {
             Some(s) => {
                 base.extend(s.snapshot());
+                self.merge_case(&mut base);
                 base.insert("audio".into(), self.audio.clone().unwrap_or(Value::Null));
             }
             None => {
@@ -232,6 +244,45 @@ impl Daemon {
         self.next_audio = Instant::now();
         self.last_rx = Instant::now();
         self.probes = 0;
+    }
+
+    /// Tell the scanner what to look for, and pick up its latest case
+    /// reading. Scan only while a bud is in the case: only then do the
+    /// broadcasts carry the case battery, as on Apple's devices. Returns
+    /// true when the reading changed.
+    fn sync_scan(&mut self) -> bool {
+        let session = self.session.as_ref().filter(|s| s.sock.is_some());
+        let want = session.filter(|s| s.bud_in_case()).and_then(|s| Some((s.keys?, s.dev.address.clone())));
+        let mut scan = ble::lock(&self.scan);
+        if let Some(address) = session.map(|s| &s.dev.address) {
+            if self.case_for.as_ref() != Some(address) {
+                // Other AirPods: forget the last pair's case.
+                self.case_for = Some(address.clone());
+                scan.case = None;
+            }
+        }
+        if scan.want != want {
+            scan.want = want;
+        }
+        let changed = scan.case != self.case_seen;
+        self.case_seen = scan.case;
+        changed
+    }
+
+    /// Fill in the case battery from the broadcasts when the AAP report
+    /// lacks it (it always does on some AirPods). A reading older than
+    /// CASE_FRESH stays as the last known level.
+    fn merge_case(&self, state: &mut Map<String, Value>) {
+        let Some((case, at)) = self.case_seen else { return };
+        let Some(Value::Object(battery)) = state.get_mut("battery") else { return };
+        if battery.get("case").and_then(|c| c["available"].as_bool()) == Some(true) {
+            return;
+        }
+        let fresh = at.elapsed() < CASE_FRESH;
+        battery.insert(
+            "case".into(),
+            json!({"level": case.level, "charging": fresh && case.charging, "available": fresh, "last_known": !fresh}),
+        );
     }
 
     /// When `check_alive` next has work to do.
@@ -475,6 +526,9 @@ impl Daemon {
             self.emit(false);
         }
         self.check_alive(now);
+        if self.sync_scan() {
+            self.emit(false);
+        }
         if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
             self.emit(true); // heartbeat: lets the shell notice a dead helper
         }

@@ -225,6 +225,11 @@ impl Session {
         Ok(())
     }
 
+    /// Whether either bud is in the case.
+    pub fn bud_in_case(&self) -> bool {
+        self.ear.0 == "case" || self.ear.1 == "case"
+    }
+
     pub fn close(&mut self) {
         self.sock = None;
     }
