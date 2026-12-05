@@ -104,9 +104,12 @@ jobs:
           echo "glibc symbols needed:"
           objdump -T "airpodsd-${{ matrix.arch }}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
           ldd "airpodsd-${{ matrix.arch }}"
+          ./source-hash.sh > source-sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: airpodsd-${{ matrix.arch }}
-          path: airpodsd/airpodsd-${{ matrix.arch }}
+          path: |
+            airpodsd/airpodsd-${{ matrix.arch }}
+            airpodsd/source-sha256
           if-no-files-found: error
