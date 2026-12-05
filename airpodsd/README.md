@@ -11,11 +11,12 @@ the mic indicator update as soon as PipeWire changes, with no polling.
 
 ## Building
 
-Needs Rust 1.85+, the PipeWire headers and libclang (for the bindings):
+Needs Rust 1.85+, the PipeWire and D-Bus headers, and libclang (for the
+bindings):
 
 ```sh
-sudo dnf install pipewire-devel clang-devel        # Fedora
-sudo apt install libpipewire-0.3-dev libclang-dev  # Debian, Ubuntu
+sudo dnf install pipewire-devel dbus-devel clang-devel           # Fedora
+sudo apt install libpipewire-0.3-dev libdbus-1-dev libclang-dev  # Debian, Ubuntu
 cargo build --release
 cargo test
 ```
