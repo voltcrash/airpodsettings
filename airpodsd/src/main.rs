@@ -1,5 +1,6 @@
 //! airpodsd - talk to AirPods over Apple's accessory protocol (AAP) on Linux.
 
+mod audio;
 mod bluez;
 mod l2cap;
 mod proto;
