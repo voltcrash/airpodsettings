@@ -4,6 +4,7 @@ mod audio;
 mod bluez;
 mod l2cap;
 mod proto;
+mod pw;
 mod util;
 
 const HELP: &str = "\
