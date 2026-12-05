@@ -274,6 +274,11 @@ impl Daemon {
     /// CASE_FRESH stays as the last known level.
     fn merge_case(&self, state: &mut Map<String, Value>) {
         let Some((case, at)) = self.case_seen else { return };
+        // Until sync_scan has run for newly connected AirPods, the reading
+        // is the last pair's.
+        if self.session.as_ref().map(|s| &s.dev.address) != self.case_for.as_ref() {
+            return;
+        }
         let Some(Value::Object(battery)) = state.get_mut("battery") else { return };
         if battery.get("case").and_then(|c| c["available"].as_bool()) == Some(true) {
             return;
@@ -950,6 +955,11 @@ mod tests {
             d.step();
             let case = out.lines().last().unwrap()["battery"]["case"].clone();
             assert_eq!(case, json!({"level": 54, "charging": false, "available": false, "last_known": true}));
+
+            // Other AirPods connect: they don't get the last pair's reading.
+            let pair = std::mem::replace(&mut d.session.as_mut().unwrap().dev.address, "11:22:33:44:55:66".into());
+            assert_eq!(d.state()["battery"]["case"], json!({"level": null, "charging": false, "available": false}));
+            d.session.as_mut().unwrap().dev.address = pair;
 
             // When AAP reports the case itself, that wins.
             send("040004000400030201 5a0201 04014e0201 0801400201".replace(' ', "").as_str());
