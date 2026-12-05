@@ -82,7 +82,7 @@
   "panel": {
     "about": "ABOUT",
     "accessibility": "ACCESSIBILITY",
-    "assumed": "(Not reported by the AirPods; showing the last value set here.)",
+    "assumed": "(Not reported by the AirPods; showing the last value set here, or Apple's default.)",
     "audio": "AUDIO",
     "audio_link": "AUDIO QUALITY",
     "controls": "CONTROLS",
