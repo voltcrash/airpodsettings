@@ -916,6 +916,55 @@ mod tests {
     }
 
     #[test]
+    fn case_battery_comes_from_the_broadcasts_while_a_bud_is_in_the_case() {
+        with_state_dir(|dir| {
+            let (mut d, out, peer) = daemon(dir, shared(Default::default()));
+            d.session.as_mut().unwrap().keys = Some(ble::tests::KEYS);
+            let send = |hex: &str| {
+                let p: Vec<u8> =
+                    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
+            };
+            // Right 90%, left 78%, case unknown to AAP; both buds in ears.
+            send("040004000400030201 5a0201 04014e0201 0801ff0401".replace(' ', "").as_str());
+            send("04000400060000 00".replace(' ', "").as_str());
+            d.step();
+            d.sync_scan(); // the loop does this at the start of the next step
+            assert_eq!(ble::lock(&d.scan).want, None, "no bud in the case: no scan");
+
+            // The right bud goes into the case.
+            send("04000400060002 00".replace(' ', "").as_str());
+            d.step();
+            d.sync_scan();
+            assert_eq!(ble::lock(&d.scan).want, Some((ble::tests::KEYS, "74:77:86:2D:57:28".into())));
+
+            // The scanner reads the case: 54%, charging.
+            ble::lock(&d.scan).case = Some((ble::CaseReading { level: 54, charging: true }, Instant::now()));
+            d.step();
+            let case = out.lines().last().unwrap()["battery"]["case"].clone();
+            assert_eq!(case, json!({"level": 54, "charging": true, "available": true, "last_known": false}));
+
+            // No broadcasts for a while: keep the level as the last known one.
+            ble::lock(&d.scan).case =
+                Some((ble::CaseReading { level: 54, charging: true }, Instant::now().checked_sub(CASE_FRESH).unwrap()));
+            d.step();
+            let case = out.lines().last().unwrap()["battery"]["case"].clone();
+            assert_eq!(case, json!({"level": 54, "charging": false, "available": false, "last_known": true}));
+
+            // When AAP reports the case itself, that wins.
+            send("040004000400030201 5a0201 04014e0201 0801400201".replace(' ', "").as_str());
+            d.step();
+            assert_eq!(out.lines().last().unwrap()["battery"]["case"]["level"], 64);
+
+            // Back in the ear: stop scanning.
+            send("04000400060000 00".replace(' ', "").as_str());
+            d.step();
+            d.sync_scan();
+            assert_eq!(ble::lock(&d.scan).want, None);
+        });
+    }
+
+    #[test]
     fn discovery_statuses() {
         with_state_dir(|_| {
             let mut d = Daemon::new(None, shared(Default::default()), None, None).unwrap();
