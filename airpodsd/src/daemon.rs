@@ -950,6 +950,29 @@ mod tests {
     }
 
     #[test]
+    fn a_first_rename_bluez_refused_is_repaired_on_reconnect() {
+        with_state_dir(|dir| {
+            let (mut d, _out, _peer) = daemon(dir, shared(Default::default()));
+            ALIASES.lock().unwrap().clear();
+            let pods = |name: &str| ("74:77:86:2D:57:28".to_string(), name.to_string());
+            assert_eq!(proto::load_alias("74:77:86:2D:57:28"), None, "never renamed here");
+            d.command("rename", &args(&["Fail Desk"]));
+            assert_eq!(aliases(1), [pods("Fail Desk")]);
+            // BlueZ still shows the old name when they reconnect.
+            let mut s = Session::new(Device { name: "Pods".into(), ..pods_device() });
+            let (a, peer) = seqpacket_pair();
+            s.sock = Some(a);
+            d.session = Some(s);
+            let mut p = b"\x04\x00\x04\x00\x1d\x00\x00\x00\x00\x00\x00\x00".to_vec();
+            p.extend_from_slice(b"Fail Desk\0A3063\0");
+            unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
+            d.step();
+            d.step();
+            assert_eq!(aliases(2), [pods("Fail Desk"), pods("Fail Desk")]);
+        });
+    }
+
+    #[test]
     fn renames_reach_bluez_in_order() {
         with_state_dir(|dir| {
             let (mut d, _out, _peer) = daemon(dir, shared(Default::default()));
