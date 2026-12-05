@@ -28,6 +28,7 @@ Two modes:
       mode off|anc|transparency|adaptive
       cycle                  next listening mode in the press-and-hold cycle
       set <setting> <value>  e.g. set conversation_awareness on
+      rename <name>          rename the AirPods (up to 32 bytes)
       settings               list the settings the connected device reported
       reconnect              drop and re-open the AAP connection
       audio                  print the Bluetooth audio link (profile, codec, mic)
