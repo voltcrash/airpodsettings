@@ -223,15 +223,25 @@ fn stop_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Err
     proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "StopDiscovery", ())
 }
 
-/// Whether a call got no answer in time, so it may still have happened.
-fn timed_out(e: &dbus::Error) -> bool {
-    matches!(e.name(), Some("org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout"))
+/// Whether a failed stop is worth repeating: it got no answer in time, or
+/// BlueZ refused it while our start was still pending (that start can
+/// still succeed).
+fn stop_again(e: &dbus::Error) -> bool {
+    matches!(
+        e.name(),
+        Some(
+            "org.freedesktop.DBus.Error.NoReply"
+                | "org.freedesktop.DBus.Error.Timeout"
+                | "org.bluez.Error.InProgress"
+                | "org.bluez.Error.Busy"
+        )
+    )
 }
 
 /// Stop discovery on the adapters in `started`, except `keep`. One whose
-/// stop got no answer stays listed, to be stopped again.
+/// stop should be repeated stays listed.
 fn stop_others(conn: &Connection, started: &mut Vec<Path<'static>>, keep: Option<&Path<'static>>) {
-    started.retain(|a| Some(a) == keep || stop_scan(conn, a).is_err_and(|e| timed_out(&e)));
+    started.retain(|a| Some(a) == keep || stop_scan(conn, a).is_err_and(|e| stop_again(&e)));
 }
 
 fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
@@ -352,6 +362,15 @@ pub mod tests {
         let mut props: PropMap = HashMap::new();
         props.insert("ManufacturerData".into(), Variant(Box::new(map)));
         props
+    }
+
+    #[test]
+    fn repeats_stops_that_may_not_have_happened() {
+        let err = |name: &str| dbus::Error::new_custom(name, "x");
+        assert!(stop_again(&err("org.freedesktop.DBus.Error.NoReply")));
+        assert!(stop_again(&err("org.bluez.Error.InProgress")));
+        assert!(!stop_again(&err("org.bluez.Error.Failed")), "no discovery started");
+        assert!(!stop_again(&err("org.bluez.Error.NotReady")), "adapter off");
     }
 
     #[test]
