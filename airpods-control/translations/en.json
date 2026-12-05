@@ -40,7 +40,7 @@
     "connecting": "Opening the AirPods control channel…",
     "error": "Connected over Bluetooth, but the control channel could not be opened. Try reconnecting the AirPods.",
     "no_device": "Connect your AirPods from the Bluetooth menu. Settings appear here as soon as they connect.",
-    "no_python": "This plugin needs python3 on PATH."
+    "no_helper": "This plugin has no helper for this computer's CPU. Prebuilt helpers cover x86_64 and aarch64."
   },
   "link": {
     "a2dp": "High quality",
@@ -158,7 +158,7 @@
     "connecting": "Connecting…",
     "error": "Could not connect",
     "no_device": "No AirPods connected",
-    "no_python": "python3 not found",
+    "no_helper": "Helper missing",
     "starting": "Starting…"
   }
 }

@@ -449,7 +449,7 @@ local function disconnectedBody()
 	local s = state.status
 	local hintKey = "hint.no_device"
 	if state.helper == "missing" then
-		hintKey = "hint.no_python"
+		hintKey = "hint.no_helper"
 	elseif s == "bluetooth_off" then
 		hintKey = "hint.bluetooth_off"
 	elseif s == "error" then
