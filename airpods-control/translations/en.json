@@ -136,6 +136,8 @@
     "conversation_awareness_caption": "Lowers media and reduces background noise when you start talking.",
     "ear_detection": "Automatic ear detection",
     "ear_detection_caption": "Route audio to the AirPods only while they are in your ears.",
+    "heart_rate": "Heart rate sensing",
+    "heart_rate_caption": "Let the AirPods measure your heart rate during workouts.",
     "in_case_tone": "Case sounds",
     "in_case_tone_caption": "Play sounds from the charging case.",
     "listening_cycle": "Press and hold cycles between",
