@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::audio;
 use crate::bluez;
-use crate::proto::{Device, Error, Session};
+use crate::proto::{Device, Error, HDR, Session};
 use crate::pw::Shared;
 use crate::util::{self, log};
 
@@ -23,6 +23,12 @@ pub const DISCOVER: Duration = Duration::from_secs(4);
 pub const AUDIO_POLL: Duration = Duration::from_secs(3);
 /// How long to let a burst of PipeWire changes settle before re-reading.
 const AUDIO_SETTLE: Duration = Duration::from_millis(50);
+/// After this long without a packet, ask the AirPods for their state. A
+/// channel that never answers is dead or silenced, and would otherwise keep
+/// showing stale ear and battery state.
+pub const PROBE_IDLE: Duration = Duration::from_secs(10);
+/// How long to wait for an answer before trying harder.
+pub const PROBE_WAIT: Duration = Duration::from_secs(3);
 const SCHEMA: u32 = 1;
 
 pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
@@ -88,6 +94,12 @@ pub struct Daemon {
     pub running: bool,
     pub audio: Option<Value>,
     pub next_audio: Instant,
+    /// When the last AAP packet arrived.
+    last_rx: Instant,
+    /// Unanswered probes since then: 1 = asked for state, 2 = repeated the
+    /// handshake.
+    probes: u8,
+    probe_at: Instant,
     server: UnixListener,
     owner_token: String,
     graph: Shared,
@@ -124,6 +136,9 @@ impl Daemon {
             running: true,
             audio: None,
             next_audio: now,
+            last_rx: now,
+            probes: 0,
+            probe_at: now,
             server,
             owner_token,
             graph,
@@ -215,6 +230,42 @@ impl Daemon {
         self.error.clear();
         self.backoff = DISCOVER;
         self.next_audio = Instant::now();
+        self.last_rx = Instant::now();
+        self.probes = 0;
+    }
+
+    /// When `check_alive` next has work to do.
+    fn probe_due(&self) -> Instant {
+        if self.probes == 0 { self.last_rx + PROBE_IDLE } else { self.probe_at + PROBE_WAIT }
+    }
+
+    /// Make sure the AirPods still answer: ask for their state after a quiet
+    /// spell, repeat the handshake if they don't answer, and reconnect if
+    /// that doesn't help either.
+    fn check_alive(&mut self, now: Instant) {
+        let Some(s) = &self.session else { return };
+        if now < self.probe_due() {
+            return;
+        }
+        let sent = match self.probes {
+            0 => s.ask_state(),
+            1 => {
+                log!("no answer from the AirPods; repeating the handshake");
+                s.handshake_again()
+            }
+            _ => {
+                self.drop_session("the AirPods stopped answering");
+                self.emit(true);
+                return;
+            }
+        };
+        if let Err(e) = sent {
+            self.drop_session(&util::os_error_text(&e));
+            self.emit(true);
+            return;
+        }
+        self.probes += 1;
+        self.probe_at = now;
     }
 
     /// Re-read the audio link. Returns true when it changed.
@@ -245,7 +296,15 @@ impl Daemon {
                     self.emit(true);
                     return;
                 }
-                Ok(n) => changed |= self.session.as_mut().unwrap().handle(&buf[..n]),
+                Ok(n) => {
+                    // Only data packets show the channel works: a channel the
+                    // AirPods have stopped serving still acks a handshake.
+                    if buf[..n].starts_with(HDR) {
+                        self.last_rx = Instant::now();
+                        self.probes = 0;
+                    }
+                    changed |= self.session.as_mut().unwrap().handle(&buf[..n]);
+                }
             }
         }
         if changed {
@@ -409,6 +468,7 @@ impl Daemon {
         if self.session.is_some() && now >= self.next_audio && self.refresh_audio() {
             self.emit(false);
         }
+        self.check_alive(now);
         if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
             self.emit(true); // heartbeat: lets the shell notice a dead helper
         }
@@ -416,7 +476,7 @@ impl Daemon {
             self.running = false;
             return;
         }
-        let deadline = if self.session.is_some() { self.next_audio } else { self.next_discover };
+        let deadline = if self.session.is_some() { self.next_audio.min(self.probe_due()) } else { self.next_discover };
         let timeout = deadline.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(200), HEARTBEAT);
 
         let aap = self.session.as_ref().and_then(|s| s.sock.as_ref()).map(|s| s.as_raw_fd());

@@ -198,6 +198,23 @@ impl Session {
         Ok(())
     }
 
+    /// Ask for the current state. A live channel answers at once with
+    /// battery, ear and other packets.
+    pub fn ask_state(&self) -> io::Result<()> {
+        self.sock.as_ref().map_or(Ok(()), |s| s.send(PKT_NOTIFICATIONS))
+    }
+
+    /// Repeat the whole handshake on the open channel. The AirPods stop
+    /// answering a channel when another client connects, even after that
+    /// client leaves; a new handshake brings the channel back.
+    pub fn handshake_again(&self) -> io::Result<()> {
+        let Some(s) = &self.sock else { return Ok(()) };
+        for pkt in [PKT_HANDSHAKE, PKT_FEATURES, PKT_NOTIFICATIONS] {
+            s.send(pkt)?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) {
         self.sock = None;
     }
