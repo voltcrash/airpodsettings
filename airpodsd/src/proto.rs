@@ -173,6 +173,9 @@ pub struct Session {
     primary: Option<&'static str>,
     ear: (Value, Value),
     meta: Vec<(&'static str, String)>,
+    /// The name given on this connection. It wins over metadata, which may
+    /// have been sent before the rename.
+    renamed: Option<String>,
     speaking: bool,
     remembered: Map<String, Value>,
     /// The broadcast keys, from OP_KEYS or saved from an earlier connection.
@@ -192,6 +195,7 @@ impl Session {
             primary: None,
             ear: (Value::Null, Value::Null),
             meta: Vec::new(),
+            renamed: None,
             speaking: false,
             remembered,
             keys,
@@ -389,10 +393,7 @@ impl Session {
         pkt.extend_from_slice(&[OP_RENAME, 0x00, 0x01, name.len() as u8, 0x00]);
         pkt.extend_from_slice(name.as_bytes());
         sock.send(&pkt)?;
-        match self.meta.iter_mut().find(|(k, _)| *k == "name") {
-            Some((_, v)) => *v = name.to_string(),
-            None => self.meta.insert(0, ("name", name.to_string())),
-        }
+        self.renamed = Some(name.to_string());
         Ok(name.to_string())
     }
 
@@ -505,9 +506,10 @@ impl Session {
         Ok(next.to_string())
     }
 
-    /// The AirPods' own name (from their metadata, or just given to them).
+    /// The AirPods' own name: given on this connection, or from their
+    /// metadata.
     pub fn reported_name(&self) -> Option<&str> {
-        self.meta("name")
+        self.renamed.as_deref().or(self.meta("name"))
     }
 
     /// The name we last set as BlueZ's alias for these AirPods.
@@ -576,7 +578,7 @@ impl Session {
             ear.insert(secondary.into(), self.ear.1.clone());
         }
         let name =
-            self.meta("name").or((!self.dev.name.is_empty()).then_some(self.dev.name.as_str())).unwrap_or("AirPods");
+            self.reported_name().or((!self.dev.name.is_empty()).then_some(self.dev.name.as_str())).unwrap_or("AirPods");
         let mut out = Map::new();
         out.insert("connected".into(), self.sock.is_some().into());
         out.insert("address".into(), self.dev.address.clone().into());
@@ -861,6 +863,12 @@ pub(crate) mod tests {
             let (mut s, peer) = connected();
             assert_eq!(s.rename("  Desk Pods ").unwrap(), "Desk Pods");
             assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
+            assert_eq!(s.snapshot()["name"], "Desk Pods");
+            // Metadata sent before the rename doesn't undo it.
+            let mut p = pkt("04000400 1d00 000000000000");
+            p.extend_from_slice(b"Old Pods\0A3063\0");
+            s.handle(&p);
+            assert_eq!(s.reported_name(), Some("Desk Pods"));
             assert_eq!(s.snapshot()["name"], "Desk Pods");
             // Counted in bytes: the curly apostrophe takes three.
             assert_eq!(s.rename("Lakshmi\u{2019}s AirPods Pro").unwrap(), "Lakshmi\u{2019}s AirPods Pro");
