@@ -29,7 +29,7 @@ cargo test -- --ignored --nocapture live_
 ```
 
 CI builds release binaries for x86_64 and aarch64 on Ubuntu 22.04, so they
-need glibc 2.35 or newer and PipeWire's `libpipewire-0.3.so.0` at runtime.
+need glibc 2.34 or newer and PipeWire's `libpipewire-0.3.so.0` at runtime.
 
 ## Layout
 

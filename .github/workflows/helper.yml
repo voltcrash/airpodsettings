@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 22.04 keeps the glibc floor low (2.35) so the binaries run on
+          # 22.04 keeps the glibc floor low (the binaries need 2.34) so they run on
           # Debian 12, Ubuntu 22.04 and anything newer.
           - arch: x86_64
             runner: ubuntu-22.04
