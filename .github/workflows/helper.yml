@@ -29,9 +29,17 @@ jobs:
       run:
         working-directory: airpodsd
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out
+        # This repository uses SHA-256 object ids, which actions/checkout
+        # can't fetch: it starts from a SHA-1 repository.
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
 
-      - name: Install PipeWire headers and libclang
+      - name: Install PipeWire and libclang
         working-directory: .
         run: |
           sudo apt-get update
