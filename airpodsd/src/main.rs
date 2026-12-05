@@ -43,7 +43,9 @@ used here; no LibrePods code is included.
 ";
 
 fn run_daemon(argv: &[String]) -> i32 {
-    let prefer = argv.iter().position(|a| a == "--address").and_then(|i| argv.get(i + 1)).cloned();
+    // An empty address means "any pair", as in the Python helper.
+    let prefer =
+        argv.iter().position(|a| a == "--address").and_then(|i| argv.get(i + 1)).filter(|a| !a.is_empty()).cloned();
     let signals = match daemon::catch_signals() {
         Ok(fd) => Some(fd),
         Err(e) => {
