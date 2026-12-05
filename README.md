@@ -78,7 +78,8 @@ Settings names: `listening_mode`, `adaptive_strength` (0-100),
 `conversation_awareness`, `personalized_volume`, `one_bud_anc`, `allow_off`,
 `listening_cycle`, `volume_swipe`, `volume_swipe_interval`, `press_speed`,
 `press_hold_duration`, `sleep_detection`, `ear_detection`, `in_case_tone`,
-`mic_mode`, `charge_limit` (optimized charge limit).
+`mic_mode`, `charge_limit` (optimized charge limit), `heart_rate` (heart rate
+sensing).
 
 ## Audio quality and the mic
 
