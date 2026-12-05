@@ -127,9 +127,11 @@ another mic, and the AirPods mic at voice quality.
 
 ## Notes
 
-- The press-and-hold cycle and "Allow Off" are not reported back by every
-  model. When they aren't, the panel shows the last value set here (stored in
-  `~/.local/state/noctalia-airpods/`) and says so.
+- Some settings are not reported back by every model: the press-and-hold
+  cycle, "Allow Off", automatic ear detection, the microphone choice and the
+  case sounds. When they aren't, the panel still offers them on the models
+  Apple's settings show them for, with the last value set here (stored in
+  `~/.local/state/noctalia-airpods/`) or Apple's default, and says so.
 - The case battery isn't in the AirPods' accessory-protocol battery report on
   every model, so the helper also reads it from their Bluetooth LE
   broadcasts, as Apple's devices do. The broadcasts are encrypted: the helper
