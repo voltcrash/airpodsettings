@@ -106,10 +106,20 @@ jobs:
           ldd "airpodsd-${{ matrix.arch }}"
           ./source-hash.sh > source-sha256
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airpodsd-${{ matrix.arch }}
+          path: |
+            airpodsd/airpodsd-${{ matrix.arch }}
+            airpodsd/source-sha256
+          if-no-files-found: error
+
       - name: Committed binaries
         # The plugin ships airpods-control/bin/airpodsd-<arch>. Fail when they
         # were built from other source, and check this CPU's one runs here
-        # (22.04: the oldest glibc and PipeWire we build for).
+        # (22.04: the oldest glibc and PipeWire we build for). Runs after the
+        # upload, so update-binaries.sh can fetch new binaries from a run
+        # that fails here.
         run: |
           want=$(./source-hash.sh)
           got=$(cat ../airpods-control/bin/airpodsd.source-sha256)
@@ -122,11 +132,3 @@ jobs:
           timeout 3 ../airpods-control/bin/airpodsd daemon > lines.jsonl || true
           cat lines.jsonl
           grep -q '"type":"state"' lines.jsonl
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: airpodsd-${{ matrix.arch }}
-          path: |
-            airpodsd/airpodsd-${{ matrix.arch }}
-            airpodsd/source-sha256
-          if-no-files-found: error
