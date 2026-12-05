@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::ble::Keys;
 use crate::l2cap::Aap;
 use crate::util::{self, log, py_strip};
 
@@ -23,6 +24,9 @@ pub const APPLE_VENDOR: &str = "004c";
 pub const PKT_HANDSHAKE: &[u8] = b"\x00\x00\x04\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 pub const PKT_FEATURES: &[u8] = b"\x04\x00\x04\x00\x4d\x00\xd7\x00\x00\x00\x00\x00\x00\x00\x00";
 pub const PKT_NOTIFICATIONS: &[u8] = b"\x04\x00\x04\x00\x0f\x00\xff\xff\xff\xff";
+/// Ask for the keys of the AirPods' Bluetooth LE broadcasts (see ble.rs).
+/// They answer with OP_KEYS, but only on the channel they are serving.
+pub const PKT_KEYS_REQUEST: &[u8] = b"\x04\x00\x04\x00\x30\x00\x05\x00";
 pub const HDR: &[u8] = b"\x04\x00\x04\x00";
 
 pub const OP_BATTERY: u8 = 0x04;
@@ -30,6 +34,7 @@ pub const OP_EAR: u8 = 0x06;
 pub const OP_CONTROL: u8 = 0x09;
 pub const OP_METADATA: u8 = 0x1D;
 pub const OP_CONVERSATION: u8 = 0x4B;
+pub const OP_KEYS: u8 = 0x31;
 
 /// Listening modes by their wire value.
 const MODES: [(u8, &str); 4] = [(1, "off"), (2, "anc"), (3, "transparency"), (4, "adaptive")];
@@ -166,11 +171,14 @@ pub struct Session {
     meta: Vec<(&'static str, String)>,
     speaking: bool,
     remembered: Map<String, Value>,
+    /// The broadcast keys, from OP_KEYS or saved from an earlier connection.
+    pub keys: Option<Keys>,
 }
 
 impl Session {
     pub fn new(dev: Device) -> Session {
         let remembered = load_remembered(&dev.address);
+        let keys = load_keys(&dev.address);
         Session {
             dev,
             sock: None,
@@ -182,6 +190,7 @@ impl Session {
             meta: Vec::new(),
             speaking: false,
             remembered,
+            keys,
         }
     }
 
@@ -194,6 +203,7 @@ impl Session {
         s.send_wait(PKT_FEATURES, timeout)?;
         std::thread::sleep(Duration::from_millis(150));
         s.send_wait(PKT_NOTIFICATIONS, timeout)?;
+        s.send_wait(PKT_KEYS_REQUEST, timeout)?;
         self.sock = Some(s);
         Ok(())
     }
@@ -236,6 +246,14 @@ impl Session {
                 true
             }
             OP_METADATA => self.metadata(&data[5..]),
+            OP_KEYS => {
+                // Not part of the visible state; the daemon hands them to the scanner.
+                if let Some(keys) = parse_keys(body).filter(|k| self.keys != Some(*k)) {
+                    save_keys(&self.dev.address, &keys);
+                    self.keys = Some(keys);
+                }
+                false
+            }
             OP_CONVERSATION if body.len() >= 4 => {
                 // 4B 00 02 00 01 <level>: 01/02 = speaking starts, 08/09 = stopped.
                 let speaking = matches!(body[3], 0x01 | 0x02);
@@ -556,6 +574,65 @@ fn save_remembered(address: &str, data: &Map<String, Value>) {
     }
 }
 
+/// OP_KEYS body: a count, then per key its type (0x01 IRK, 0x04 encryption
+/// key), a zero byte, its length, a zero byte and the key.
+fn parse_keys(body: &[u8]) -> Option<Keys> {
+    let (mut irk, mut enc) = (None, None);
+    let mut rest = body.get(1..)?;
+    for _ in 0..*body.first()? {
+        let (kind, len) = (*rest.first()?, *rest.get(2)? as usize);
+        let key: [u8; 16] = rest.get(4..4 + len)?.try_into().ok()?;
+        match kind {
+            0x01 => irk = Some(key),
+            0x04 => enc = Some(key),
+            _ => {}
+        }
+        rest = &rest[4 + len..];
+    }
+    Some(Keys { irk: irk?, enc: enc? })
+}
+
+fn keys_path(address: &str) -> PathBuf {
+    util::state_dir().join(format!("{}.keys", address.replace(':', "").to_lowercase()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<[u8; 16]> {
+    let v: Option<Vec<u8>> =
+        (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+    v?.try_into().ok()
+}
+
+fn load_keys(address: &str) -> Option<Keys> {
+    let v: Value = serde_json::from_slice(&fs::read(keys_path(address)).ok()?).ok()?;
+    Some(Keys { irk: unhex(v["irk"].as_str()?)?, enc: unhex(v["enc"].as_str()?)? })
+}
+
+/// Save the keys readable only by the user: they identify and decrypt the
+/// AirPods' broadcasts.
+fn save_keys(address: &str, keys: &Keys) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = keys_path(address);
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    let data = json!({"irk": hex(&keys.irk), "enc": hex(&keys.enc)}).to_string();
+    let r = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(data.as_bytes()))
+        .and_then(|_| fs::rename(&tmp, &path));
+    if let Err(e) = r {
+        log!("could not save the AirPods' broadcast keys: {}", util::os_error_text(&e));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -635,6 +712,32 @@ pub(crate) mod tests {
             assert_eq!(st["adaptive_strength"], 70);
             assert_eq!(st["listening_cycle"], json!(["anc", "transparency", "adaptive"]));
             assert_eq!(st["press_speed"], "slower");
+        });
+    }
+
+    #[test]
+    fn stores_the_broadcast_keys_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|_| {
+            let mut s = Session::new(pods());
+            assert_eq!(s.keys, None);
+            let irk = "00112233445566778899aabbccddeeff";
+            let enc = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+            let reply = format!("04000400 3100 02 01001000 {irk} 04001000 {enc}");
+            assert!(!s.handle(&pkt(&reply)), "keys aren't visible state");
+            let want = Keys { irk: unhex(irk).unwrap(), enc: unhex(enc).unwrap() };
+            assert_eq!(s.keys, Some(want));
+            let mode = fs::metadata(keys_path(&s.dev.address)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(Session::new(pods()).keys, Some(want), "loaded on the next connection");
+
+            // Short or incomplete replies are ignored.
+            let mut t = Session::new(pods());
+            t.keys = None;
+            t.handle(&pkt(&format!("04000400 3100 02 01001000 {irk}")));
+            t.handle(&pkt(&format!("04000400 3100 01 01001000 {irk}")));
+            t.handle(&pkt("04000400 3100 02 0100"));
+            assert_eq!(t.keys, None);
         });
     }
 
