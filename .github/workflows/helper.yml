@@ -1,9 +1,10 @@
 name: helper
 
 on:
-  pull_request:
+  # Branches of this repo build on push (their PRs show those checks); pull
+  # requests only build here when they come from a fork.
   push:
-    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -12,6 +13,7 @@ permissions:
 jobs:
   build:
     name: build (${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
