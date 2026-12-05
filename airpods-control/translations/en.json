@@ -130,6 +130,8 @@
     "adaptive_strength": "Adaptive strength",
     "allow_off": "Allow Off mode",
     "allow_off_caption": "Let press-and-hold and the mode picker turn noise control off.",
+    "charge_limit": "Optimized charge limit",
+    "charge_limit_caption": "Stop charging at about 80% until you're likely to use the AirPods, to slow battery aging.",
     "conversation_awareness": "Conversation Awareness",
     "conversation_awareness_caption": "Lowers media and reduces background noise when you start talking.",
     "ear_detection": "Automatic ear detection",
