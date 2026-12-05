@@ -833,12 +833,31 @@ mod tests {
             // A handshake ack alone doesn't count as an answer.
             let ack = b"\x01\x00\x04\x00\x00\x00";
             unsafe { libc::send(peer.as_raw_fd(), ack.as_ptr() as *const libc::c_void, ack.len(), 0) };
+            d.probe_at = Instant::now();
             d.step();
+            assert!(d.session.is_some());
             assert_eq!(d.probes, 2);
             d.probe_at = ago(PROBE_WAIT);
             d.step();
             assert!(d.session.is_none());
             assert_eq!(out.lines().last().unwrap()["connected"], false);
+        });
+    }
+
+    #[test]
+    fn an_answer_waiting_past_the_deadline_still_counts() {
+        with_state_dir(|dir| {
+            let (mut d, _out, peer) = daemon(dir, shared(Default::default()));
+            // Asked for state; the answer arrived, but the loop was busy until
+            // after the deadline.
+            d.probes = 1;
+            d.probe_at = Instant::now().checked_sub(PROBE_WAIT).unwrap();
+            let ear = b"\x04\x00\x04\x00\x06\x00\x00\x01";
+            unsafe { libc::send(peer.as_raw_fd(), ear.as_ptr() as *const libc::c_void, ear.len(), 0) };
+            d.check_alive(Instant::now());
+            assert_eq!(d.probes, 0);
+            assert!(sent(&peer).is_empty(), "no handshake repeated");
+            assert!(d.session.is_some());
         });
     }
 
