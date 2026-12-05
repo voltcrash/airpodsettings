@@ -44,18 +44,14 @@
   },
   "link": {
     "a2dp": "High quality",
-    "a2dp_hint": "Stereo playback with the AirPods mic off. Unless \"Keep high quality\" is on, an app that records from the AirPods switches them to headset mode.",
     "headset": "Headset mode",
-    "headset_hint": "Turns the AirPods mic on. Playback drops to mono voice quality. Your app may need the AirPods picked as its input.",
     "keep_quality": "Keep high quality with the mic on",
     "keep_quality_caption": "When an app records, stay in high quality and use your computer's mic instead of switching the AirPods to headset mode. Applies to every Bluetooth headset.",
     "mic": "Default mic: {name}",
     "off": "No audio",
     "recording": "{app} is using {mic}",
     "recording_short": "Mic in use",
-    "recording_unknown_mic": "{app} is using the mic",
-    "use_a2dp": "High quality",
-    "use_headset": "AirPods mic"
+    "recording_unknown_mic": "{app} is using the mic"
   },
   "mode": {
     "adaptive": "Adaptive",

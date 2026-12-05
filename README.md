@@ -91,18 +91,19 @@ Microphone". With high quality kept on, the music doesn't change when an app
 starts recording, so this is how you can tell the mic is live. It updates
 as soon as an app starts or stops recording.
 
-- **Keep high quality with the mic on** turns off WirePlumber's
-  `bluetooth.autoswitch-to-headset-profile` (saved with
-  `wpctl settings --save`). The AirPods stay in A2DP, and apps record from
-  your default mic, such as the laptop's built-in one. This applies to every
-  Bluetooth headset, not only the AirPods. Turning it off restores
-  WirePlumber's switching.
-- **High quality / AirPods mic** switches the mode right away, for example
-  for a call on the AirPods mic (the app may need the AirPods picked as its
-  input). With the switch above off, an app that records from the AirPods
-  still moves them to headset mode. PipeWire picks the best codec both sides
-  support. PipeWire 1.6+ includes Apple's 24 kHz LC3 headset codec and uses
-  it when the AirPods offer it, instead of 16 kHz mSBC.
+The card has one switch, **Keep high quality with the mic on**:
+
+- **On:** the AirPods stay in high quality while an app records, and apps
+  record from your default mic, such as the laptop's built-in one. This
+  turns off WirePlumber's `bluetooth.autoswitch-to-headset-profile` (saved
+  with `wpctl settings --save`), so it applies to every Bluetooth headset,
+  not only the AirPods.
+- **Off:** WirePlumber's default. Recording switches the AirPods to headset
+  mode so apps can use the AirPods mic, and playback drops to voice
+  quality until the recording stops. PipeWire picks the best codec both
+  sides support; PipeWire 1.6+ includes Apple's 24 kHz LC3 headset codec
+  and uses it when the AirPods offer it, instead of 16 kHz mSBC. The two
+  modes keep separate volumes, so the volume can change with the switch.
 
 macOS 26 can keep AirPods in 48 kHz stereo *with* the AirPods mic. It does
 that with an Apple-only extension of headset mode, which BlueZ and PipeWire
