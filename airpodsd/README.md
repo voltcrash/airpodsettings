@@ -1,0 +1,44 @@
+# airpodsd
+
+The helper behind the AirPods Control plugin, in Rust. It keeps Apple's
+accessory protocol (AAP) channel to the AirPods open, prints the state as
+JSON lines for the plugin's service, and takes commands on a Unix socket.
+Run `airpodsd help` for the commands.
+
+It uses about 1.5 MB of its own memory (the Python helper it replaces used
+about 18 MB). PipeWire is read through libpipewire, so the audio card and
+the mic indicator update as soon as PipeWire changes, with no polling.
+
+## Building
+
+Needs Rust 1.85+, the PipeWire headers and libclang (for the bindings):
+
+```sh
+sudo dnf install pipewire-devel clang-devel        # Fedora
+sudo apt install libpipewire-0.3-dev libclang-dev  # Debian, Ubuntu
+cargo build --release
+cargo test
+```
+
+The tests need no AirPods and no PipeWire. Two more run against the live
+PipeWire daemon, comparing the mirrored graph with `pw-dump` and timing how
+fast a new recording shows up:
+
+```sh
+cargo test -- --ignored --nocapture live_
+```
+
+CI builds release binaries for x86_64 and aarch64 on Ubuntu 22.04, so they
+need glibc 2.35 or newer and PipeWire's `libpipewire-0.3.so.0` at runtime.
+
+## Layout
+
+| File | |
+| --- | --- |
+| `proto.rs` | AAP packets, the settings table, the session state |
+| `l2cap.rs` | The Bluetooth L2CAP socket |
+| `bluez.rs` | Finding the AirPods through BlueZ (`busctl`) |
+| `pw.rs` | The PipeWire thread that mirrors the graph |
+| `audio.rs` | Profile, codec, mic and recording apps from that graph; `wpctl` calls |
+| `daemon.rs` | The poll loop, the control socket and every command |
+| `client.rs` | `airpodsd <command>` |
