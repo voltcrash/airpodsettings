@@ -134,7 +134,8 @@ pub fn set_alias(address: &str, name: &str) -> bool {
     for path in paths {
         let out = util::run(
             "busctl",
-            &["--system", "set-property", "org.bluez", &path, "org.bluez.Device1", "Alias", "s", name],
+            // "--": a name may start with a hyphen.
+            &["--system", "set-property", "--", "org.bluez", &path, "org.bluez.Device1", "Alias", "s", name],
             Duration::from_secs(5),
         );
         ok &= out.is_ok_and(|o| o.success);
