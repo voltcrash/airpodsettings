@@ -22,13 +22,15 @@ AirPods ──L2CAP PSM 0x1001 (AAP)──> bin/airpodsd ──JSON lines──>
   (`airpodsd-x86_64` or `airpodsd-aarch64`). It finds the connected AirPods
   via BlueZ, opens Apple's accessory protocol channel, decodes battery, ear
   detection, metadata and control settings, and sends setting changes. It
-  also watches PipeWire for the audio card. It's written in Rust and uses
-  about 1.5 MB of memory of its own; the source is in [`airpodsd/`](airpodsd/).
+  also watches PipeWire for the audio card and, while a bud is in the case,
+  the AirPods' Bluetooth LE broadcasts for the case battery. It's written in
+  Rust and uses about 2 MB of memory of its own; the source is in
+  [`airpodsd/`](airpodsd/).
 - The plugin service starts it with `runStream`, restarts it if it goes quiet,
   and relays commands. The helper exits with the shell.
 - The panel only shows settings that the connected model actually reports.
-- Protocol reference: the LibrePods docs (librepods-org/librepods, `docs/`).
-  No LibrePods code is used.
+- Protocol reference: the LibrePods project (librepods-org/librepods), its
+  docs and, for the broadcast format, its sources. No LibrePods code is used.
 
 ## Install (local source)
 
@@ -125,6 +127,13 @@ another mic, and the AirPods mic at voice quality.
 - The press-and-hold cycle and "Allow Off" are not reported back by every
   model. When they aren't, the panel shows the last value set here (stored in
   `~/.local/state/noctalia-airpods/`) and says so.
+- The case battery isn't in the AirPods' accessory-protocol battery report on
+  every model, so the helper also reads it from their Bluetooth LE
+  broadcasts, as Apple's devices do. The broadcasts are encrypted: the helper
+  asks the AirPods for the keys and keeps them in
+  `~/.local/state/noctalia-airpods/<address>.keys`, readable only by you. It
+  scans only while a bud is in the case. After 30 s without a broadcast (the
+  lid closed), the panel keeps the last known level.
 - Hearing-aid and Loud Sound Reduction features need BlueZ vendor-ID spoofing
   (`DeviceID = bluetooth:004C:0000:0000`), so they are not exposed.
 - Tested with AirPods Pro 3 (A3063) on Fedora Asahi, Noctalia 5.6.0.
