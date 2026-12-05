@@ -8,9 +8,24 @@
 //! their rotating addresses apart from other Apple devices', and an
 //! encryption key for the payload.
 
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use dbus::Path;
+use dbus::arg::{PropMap, RefArg, Variant};
+use dbus::blocking::stdintf::org_freedesktop_dbus::{
+    ObjectManager, ObjectManagerInterfacesAdded, PropertiesPropertiesChanged,
+};
+use dbus::blocking::{Connection, Proxy};
+use dbus::message::MatchRule;
+
+use crate::util::log;
 
 /// The keys the AirPods hand out over AAP.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +127,164 @@ pub fn case_battery(keys: &Keys, address: &str, data: &[u8]) -> Option<CaseReadi
     (raw != 0xFF && level <= 100).then_some(CaseReading { level, charging })
 }
 
+// ── Scanner ──────────────────────────────────────────────────────────────────
+
+/// What the daemon wants scanned, and what the scanner last saw.
+#[derive(Default)]
+pub struct Scan {
+    /// Scan for these AirPods (their keys and public address), or not at all.
+    pub want: Option<(Keys, String)>,
+    /// The last case reading and when it arrived.
+    pub case: Option<(CaseReading, Instant)>,
+}
+
+pub type Shared = Arc<Mutex<Scan>>;
+
+pub fn lock(scan: &Shared) -> MutexGuard<'_, Scan> {
+    scan.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const BLUEZ: &str = "org.bluez";
+const TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY: Duration = Duration::from_secs(5);
+/// Ask BlueZ to scan again this often, in case it restarted and forgot.
+const RESCAN: Duration = Duration::from_secs(30);
+
+/// Apple's manufacturer data out of a Device1 `ManufacturerData` value
+/// (a{qv}, the v holding ay).
+fn apple_data(v: &dyn RefArg) -> Option<Vec<u8>> {
+    let mut items = v.as_iter()?;
+    while let (Some(key), Some(value)) = (items.next(), items.next()) {
+        if key.as_u64() == Some(APPLE as u64) {
+            let bytes = value.as_iter()?.next()?; // unwrap the variant
+            return bytes.as_iter()?.map(|b| b.as_u64().map(|n| n as u8)).collect();
+        }
+    }
+    None
+}
+
+/// "/org/bluez/hci0/dev_6C_EF_A2_9B_B4_95" -> "6C:EF:A2:9B:B4:95".
+fn address_of(path: &str) -> Option<String> {
+    Some(path.rsplit_once("/dev_")?.1.replace('_', ":"))
+}
+
+/// Feed one device's changed properties to the scan state. Returns true
+/// when the case reading changed.
+fn on_device(scan: &Shared, path: &str, props: &PropMap) -> bool {
+    let Some(data) = props.get("ManufacturerData").and_then(|v| apple_data(&*v.0)) else { return false };
+    let Some(address) = address_of(path) else { return false };
+    let mut s = lock(scan);
+    let Some((keys, _)) = &s.want else { return false };
+    let Some(reading) = case_battery(keys, &address, &data) else { return false };
+    let changed = s.case.map(|(c, _)| c) != Some(reading);
+    s.case = Some((reading, Instant::now()));
+    changed
+}
+
+/// Wake the daemon's poll loop. A full pipe already means "changed".
+fn poke(wake: &OwnedFd) {
+    let _ = unsafe { libc::write(wake.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
+}
+
+/// The adapter the AirPods are connected through.
+fn adapter_for(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::Error> {
+    let root = Proxy::new(BLUEZ, "/", TIMEOUT, conn);
+    for (path, ifaces) in root.get_managed_objects()? {
+        let Some(dev) = ifaces.get("org.bluez.Device1") else { continue };
+        if dev.get("Address").and_then(|a| a.0.as_str()).is_some_and(|a| a.eq_ignore_ascii_case(address)) {
+            if let Some((adapter, _)) = path.rsplit_once("/dev_") {
+                return Ok(Path::from(adapter.to_string()));
+            }
+        }
+    }
+    Err(dbus::Error::new_failed("the AirPods are not known to BlueZ"))
+}
+
+fn start_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Error> {
+    let proxy = Proxy::new(BLUEZ, adapter.clone(), TIMEOUT, conn);
+    let mut filter: PropMap = HashMap::new();
+    filter.insert("Transport".into(), Variant(Box::new("le".to_string())));
+    filter.insert("DuplicateData".into(), Variant(Box::new(true)));
+    proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "SetDiscoveryFilter", (filter,))?;
+    match proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "StartDiscovery", ()) {
+        Err(e) if e.name() == Some("org.bluez.Error.InProgress") => Ok(()),
+        r => r,
+    }
+}
+
+fn stop_scan(conn: &Connection, adapter: &Path<'static>) {
+    let proxy = Proxy::new(BLUEZ, adapter.clone(), TIMEOUT, conn);
+    let _ = proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "StopDiscovery", ());
+}
+
+fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
+    let conn = Connection::new_system()?;
+    let (s, w) = (scan.clone(), wake.clone());
+    let changed = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged").with_sender(BLUEZ);
+    conn.add_match(changed, move |sig: PropertiesPropertiesChanged, _, msg| {
+        let path = msg.path().map(|p| p.to_string()).unwrap_or_default();
+        if sig.interface_name == "org.bluez.Device1" && on_device(&s, &path, &sig.changed_properties) {
+            poke(&w);
+        }
+        true
+    })?;
+    let (s, w) = (scan.clone(), wake.clone());
+    let added = MatchRule::new_signal("org.freedesktop.DBus.ObjectManager", "InterfacesAdded").with_sender(BLUEZ);
+    conn.add_match(added, move |sig: ObjectManagerInterfacesAdded, _, _| {
+        if let Some(props) = sig.interfaces.get("org.bluez.Device1") {
+            if on_device(&s, &sig.object, props) {
+                poke(&w);
+            }
+        }
+        true
+    })?;
+
+    // The adapter we're scanning on, and when to ask BlueZ again.
+    let mut scanning: Option<Path<'static>> = None;
+    let mut next_start = Instant::now();
+    loop {
+        let want = lock(scan).want.as_ref().map(|(_, address)| address.clone());
+        match (want, &scanning) {
+            (Some(address), _) if Instant::now() >= next_start => {
+                match adapter_for(&conn, &address).and_then(|a| start_scan(&conn, &a).map(|_| a)) {
+                    Ok(adapter) => {
+                        if scanning.is_none() {
+                            log!("scanning for the AirPods' broadcasts");
+                        }
+                        scanning = Some(adapter);
+                        next_start = Instant::now() + RESCAN;
+                    }
+                    Err(e) => {
+                        log!("could not scan for the AirPods' broadcasts: {}", e.message().unwrap_or("unknown error"));
+                        next_start = Instant::now() + RETRY;
+                    }
+                }
+            }
+            (None, Some(adapter)) => {
+                stop_scan(&conn, adapter);
+                scanning = None;
+                next_start = Instant::now();
+            }
+            _ => {}
+        }
+        conn.process(Duration::from_millis(500))?;
+    }
+}
+
+/// Run the scanner on its own thread. It scans while `Scan::want` is set,
+/// stores case readings in `Scan::case` and pokes `wake` when they change.
+pub fn spawn(scan: Shared, wake: OwnedFd) {
+    let wake = Arc::new(wake);
+    let _ = thread::Builder::new().name("ble".into()).spawn(move || {
+        loop {
+            if let Err(e) = run(&scan, &wake) {
+                log!("lost the system bus: {}", e.message().unwrap_or("unknown error"));
+            }
+            thread::sleep(RETRY);
+        }
+    });
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -139,6 +312,33 @@ pub mod tests {
         d.extend_from_slice(&[PROXIMITY, PROXIMITY_LEN, 0x01, 0x27, 0x20, 0x53, 0x79, 0xD5, 0x56, 0x00, 0x05]);
         d.extend_from_slice(&aes_encrypt(&keys.enc, &plain));
         d
+    }
+
+    /// ManufacturerData as BlueZ sends it: a{qv} holding ay.
+    fn manufacturer_data(entries: &[(u16, Vec<u8>)]) -> PropMap {
+        let map: HashMap<u16, Variant<Box<dyn RefArg>>> =
+            entries.iter().map(|(k, v)| (*k, Variant(Box::new(v.clone()) as Box<dyn RefArg>))).collect();
+        let mut props: PropMap = HashMap::new();
+        props.insert("ManufacturerData".into(), Variant(Box::new(map)));
+        props
+    }
+
+    #[test]
+    fn scanner_keeps_the_latest_case_reading() {
+        let scan: Shared = Default::default();
+        let a = rpa(&KEYS.irk, [0x0A, 0x0B, 0x0C]);
+        let path = format!("/org/bluez/hci0/dev_{}", a.replace(':', "_"));
+        let mut plain = [0u8; 16];
+        plain[3] = 0xB6;
+        let props = manufacturer_data(&[(0x0006, vec![1, 2]), (APPLE, broadcast(&KEYS, plain))]);
+
+        assert!(!on_device(&scan, &path, &props), "nothing wanted, nothing read");
+        lock(&scan).want = Some((KEYS, "74:77:86:2D:57:28".into()));
+        assert!(on_device(&scan, &path, &props));
+        assert_eq!(lock(&scan).case.map(|(c, _)| c), Some(CaseReading { level: 54, charging: true }));
+        assert!(!on_device(&scan, &path, &props), "same reading");
+        assert!(!on_device(&scan, "/org/bluez/hci0/dev_74_77_86_2D_57_28", &props), "someone else's address");
+        assert!(!on_device(&scan, &path, &HashMap::new()), "no manufacturer data");
     }
 
     #[test]
