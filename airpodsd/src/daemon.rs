@@ -8,7 +8,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -36,8 +35,6 @@ const SCHEMA: u32 = 1;
 pub const CASE_FRESH: Duration = Duration::from_secs(30);
 
 pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
-/// Sets the name BlueZ shows for an address.
-pub type Aliaser = fn(&str, &str) -> bool;
 
 fn reply_error(msg: impl Into<String>) -> Value {
     json!({"ok": false, "error": msg.into()})
@@ -114,9 +111,7 @@ pub struct Daemon {
     signals: Option<OwnedFd>,
     pub wpctl: String,
     pub find: Finder,
-    pub alias: Aliaser,
-    /// The AirPods renamed here whose new name still has to reach BlueZ.
-    alias_due: Option<String>,
+    pub aliases: bluez::Aliases,
     pub out: Box<dyn Write + Send>,
     /// Shared with the broadcast scanner (ble.rs).
     pub scan: ble::Shared,
@@ -160,8 +155,7 @@ impl Daemon {
             signals,
             wpctl: "wpctl".into(),
             find: bluez::find_airpods,
-            alias: bluez::set_alias,
-            alias_due: None,
+            aliases: bluez::Aliases::spawn(bluez::set_alias),
             out: Box::new(io::stdout()),
             scan: Default::default(),
             case_seen: None,
@@ -218,7 +212,6 @@ impl Daemon {
         }
         self.session = None;
         self.audio = None;
-        self.alias_due = None;
         if !reason.is_empty() {
             log!("disconnected: {reason}");
         }
@@ -278,26 +271,17 @@ impl Daemon {
         changed
     }
 
-    /// Keep the name BlueZ shows in step with the AirPods' own: after a
-    /// rename here, and when they report a new name given elsewhere (on an
-    /// iPhone) in place of the one we set. The name is noted before BlueZ
-    /// is asked, so each is tried once, and BlueZ is asked on a thread of
-    /// its own, since it can be slow.
+    /// Follow a name the AirPods were given elsewhere (on an iPhone) when
+    /// BlueZ shows one we gave it: otherwise our alias would hide the new
+    /// name. Each name is queued once.
     fn sync_alias(&mut self) {
         let Some(s) = self.session.as_mut().filter(|s| s.sock.is_some()) else { return };
         let Some(name) = s.reported_name().map(str::to_string) else { return };
-        let renamed_here = self.alias_due.as_deref() == Some(s.dev.address.as_str());
-        if !renamed_here && s.given_alias().is_none_or(|given| given == name) {
+        if s.given_alias.as_deref().is_none_or(|given| given == name) || s.alias_asked.as_ref() == Some(&name) {
             return;
         }
-        self.alias_due = None;
-        s.note_alias(&name);
-        let (alias, address) = (self.alias, s.dev.address.clone());
-        let _ = thread::Builder::new().name("alias".into()).spawn(move || {
-            if !alias(&address, &name) {
-                log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
-            }
-        });
+        self.aliases.queue(&s.dev.address, &name);
+        s.alias_asked = Some(name);
     }
 
     /// Fill in the case battery from the broadcasts when the AAP report
@@ -507,8 +491,9 @@ impl Daemon {
         let session = self.session.as_mut().unwrap();
         let name = session.rename(&args.join(" "))?;
         session.dev.name = name.clone();
-        // BlueZ can be slow: its name follows after the reply (sync_alias).
-        self.alias_due = Some(session.dev.address.clone());
+        // BlueZ shows the new name too; Aliases asks it off the loop.
+        self.aliases.queue(&session.dev.address, &name);
+        session.alias_asked = Some(name.clone());
         Ok(json!({"ok": true, "changed": true, "name": name}))
     }
 
@@ -679,11 +664,13 @@ mod tests {
     use super::*;
     use crate::audio::tests::{ADDR, DEV_ID, add_recorder, fixture};
     use crate::l2cap::seqpacket_pair;
+    use crate::proto;
     use crate::proto::tests::pods as pods_device;
     use crate::proto::tests::{pods, sent, with_state_dir};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
+    use std::thread;
 
     /// Shared buffer standing in for stdout.
     #[derive(Clone, Default)]
@@ -745,7 +732,7 @@ mod tests {
         d.out = Box::new(out.clone());
         d.wpctl = fake_wpctl(dir);
         d.find = no_device;
-        d.alias = fake_alias;
+        d.aliases = bluez::Aliases::spawn(fake_alias);
         let mut s = Session::new(pods());
         let (a, b) = seqpacket_pair();
         s.sock = Some(a);
@@ -757,9 +744,10 @@ mod tests {
     /// Names given to BlueZ by fake_alias, as (address, name).
     static ALIASES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+    /// Records the request; BlueZ "fails" names starting with "Fail".
     fn fake_alias(address: &str, name: &str) -> bool {
         ALIASES.lock().unwrap().push((address.into(), name.into()));
-        true
+        !name.starts_with("Fail")
     }
 
     fn shared(g: crate::audio::Graph) -> Shared {
@@ -901,9 +889,12 @@ mod tests {
                 json!({"ok": true, "changed": true, "name": "Desk Pods"})
             );
             assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
-            assert!(ALIASES.lock().unwrap().is_empty(), "BlueZ waits until after the reply");
-            d.step();
             assert_eq!(aliases(1), [pods("Desk Pods")]);
+            assert_eq!(
+                proto::load_alias("74:77:86:2D:57:28").as_deref(),
+                Some("Desk Pods"),
+                "saved once BlueZ took it"
+            );
             assert_eq!(d.state()["name"], "Desk Pods");
             assert_eq!(d.command("rename", &[])["error"], "usage: rename <name>");
             assert_eq!(d.command("rename", &args(&[&"x".repeat(33)]))["error"], "the name can be at most 32 bytes");
@@ -911,49 +902,58 @@ mod tests {
             assert_eq!(aliases(2).len(), 1, "no alias for a refused name, none twice");
 
             // Metadata sent before the rename doesn't bring the old name back.
-            let meta = |name: &str| {
+            let meta = |peer: &OwnedFd, name: &str| {
                 let mut p = b"\x04\x00\x04\x00\x1d\x00\x00\x00\x00\x00\x00\x00".to_vec();
                 p.extend_from_slice(name.as_bytes());
                 p.extend_from_slice(b"\0A3063\0");
                 unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
             };
-            meta("Old Pods");
+            meta(&peer, "Old Pods");
             d.step();
             d.step();
             assert_eq!(d.state()["name"], "Desk Pods");
             assert_eq!(aliases(2).len(), 1);
 
             // Renamed on an iPhone: the next connection reports it, and BlueZ follows.
-            let mut s = Session::new(pods_device());
-            let (a, b) = seqpacket_pair();
-            s.sock = Some(a);
-            d.session = Some(s);
-            let peer = b;
-            let mut p = b"\x04\x00\x04\x00\x1d\x00\x00\x00\x00\x00\x00\x00".to_vec();
-            p.extend_from_slice(b"Travel Pods\0A3063\0");
-            unsafe { libc::send(peer.as_raw_fd(), p.as_ptr() as *const libc::c_void, p.len(), 0) };
+            let reconnect = |d: &mut Daemon| {
+                let mut s = Session::new(pods_device());
+                let (a, b) = seqpacket_pair();
+                s.sock = Some(a);
+                d.session = Some(s);
+                b
+            };
+            let peer = reconnect(&mut d);
+            meta(&peer, "Travel Pods");
             d.step();
             d.step();
             assert_eq!(aliases(2), [pods("Desk Pods"), pods("Travel Pods")]);
             d.step();
             assert_eq!(aliases(3).len(), 2, "once per name");
+
+            // BlueZ refuses: the name isn't saved as given, so it's tried again later.
+            ALIASES.lock().unwrap().clear();
+            d.command("rename", &args(&["Fail Pods"]));
+            assert_eq!(aliases(1), [pods("Fail Pods")]);
+            assert_eq!(proto::load_alias("74:77:86:2D:57:28").as_deref(), Some("Travel Pods"));
+            let peer = reconnect(&mut d);
+            meta(&peer, "Fail Pods");
+            d.step();
+            d.step();
+            assert_eq!(aliases(2).len(), 2, "a new connection tries the name again");
         });
     }
 
     #[test]
-    fn a_pending_alias_stays_with_its_airpods() {
+    fn renames_reach_bluez_in_order() {
         with_state_dir(|dir| {
             let (mut d, _out, _peer) = daemon(dir, shared(Default::default()));
             ALIASES.lock().unwrap().clear();
-            d.command("rename", &args(&["Desk Pods"]));
-            // Gone before the loop came round to BlueZ; other AirPods connect.
-            d.drop_session("gone");
-            let mut s = Session::new(Device { address: "11:22:33:44:55:66".into(), name: "B".into(), product: 0x2027 });
-            let (a, _b) = seqpacket_pair();
-            s.sock = Some(a);
-            d.session = Some(s);
-            d.step();
-            assert!(aliases(1).is_empty(), "their BlueZ name is left alone");
+            for name in ["One", "Two", "Three"] {
+                d.command("rename", &args(&[name]));
+            }
+            let got = aliases(3);
+            assert_eq!(got.last().unwrap().1, "Three", "the newest name wins: {got:?}");
+            assert_eq!(proto::load_alias("74:77:86:2D:57:28").as_deref(), Some("Three"));
         });
     }
 
