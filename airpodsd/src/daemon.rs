@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::audio;
 use crate::bluez;
-use crate::proto::{Device, Error, Session};
+use crate::proto::{Device, Error, HDR, Session};
 use crate::pw::Shared;
 use crate::util::{self, log};
 
@@ -23,6 +23,12 @@ pub const DISCOVER: Duration = Duration::from_secs(4);
 pub const AUDIO_POLL: Duration = Duration::from_secs(3);
 /// How long to let a burst of PipeWire changes settle before re-reading.
 const AUDIO_SETTLE: Duration = Duration::from_millis(50);
+/// After this long without a packet, ask the AirPods for their state. A
+/// channel that never answers is dead or silenced, and would otherwise keep
+/// showing stale ear and battery state.
+pub const PROBE_IDLE: Duration = Duration::from_secs(10);
+/// How long to wait for an answer before trying harder.
+pub const PROBE_WAIT: Duration = Duration::from_secs(3);
 const SCHEMA: u32 = 1;
 
 pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
@@ -88,6 +94,12 @@ pub struct Daemon {
     pub running: bool,
     pub audio: Option<Value>,
     pub next_audio: Instant,
+    /// When the last AAP packet arrived.
+    last_rx: Instant,
+    /// Unanswered probes since then: 1 = asked for state, 2 = repeated the
+    /// handshake.
+    probes: u8,
+    probe_at: Instant,
     server: UnixListener,
     owner_token: String,
     graph: Shared,
@@ -124,6 +136,9 @@ impl Daemon {
             running: true,
             audio: None,
             next_audio: now,
+            last_rx: now,
+            probes: 0,
+            probe_at: now,
             server,
             owner_token,
             graph,
@@ -215,6 +230,48 @@ impl Daemon {
         self.error.clear();
         self.backoff = DISCOVER;
         self.next_audio = Instant::now();
+        self.last_rx = Instant::now();
+        self.probes = 0;
+    }
+
+    /// When `check_alive` next has work to do.
+    fn probe_due(&self) -> Instant {
+        if self.probes == 0 { self.last_rx + PROBE_IDLE } else { self.probe_at + PROBE_WAIT }
+    }
+
+    /// Make sure the AirPods still answer: ask for their state after a quiet
+    /// spell, repeat the handshake if they don't answer, and reconnect if
+    /// that doesn't help either.
+    fn check_alive(&mut self, now: Instant) {
+        if self.session.is_none() || now < self.probe_due() {
+            return;
+        }
+        // Read anything already waiting first: a slow client command can
+        // hold the loop past the deadline while the answer sits unread.
+        self.on_aap();
+        if now < self.probe_due() {
+            return;
+        }
+        let Some(s) = &self.session else { return };
+        let sent = match self.probes {
+            0 => s.ask_state(),
+            1 => {
+                log!("no answer from the AirPods; repeating the handshake");
+                s.handshake_again()
+            }
+            _ => {
+                self.drop_session("the AirPods stopped answering");
+                self.emit(true);
+                return;
+            }
+        };
+        if let Err(e) = sent {
+            self.drop_session(&util::os_error_text(&e));
+            self.emit(true);
+            return;
+        }
+        self.probes += 1;
+        self.probe_at = now;
     }
 
     /// Re-read the audio link. Returns true when it changed.
@@ -245,7 +302,15 @@ impl Daemon {
                     self.emit(true);
                     return;
                 }
-                Ok(n) => changed |= self.session.as_mut().unwrap().handle(&buf[..n]),
+                Ok(n) => {
+                    // Only data packets show the channel works: a channel the
+                    // AirPods have stopped serving still acks a handshake.
+                    if buf[..n].starts_with(HDR) {
+                        self.last_rx = Instant::now();
+                        self.probes = 0;
+                    }
+                    changed |= self.session.as_mut().unwrap().handle(&buf[..n]);
+                }
             }
         }
         if changed {
@@ -409,6 +474,7 @@ impl Daemon {
         if self.session.is_some() && now >= self.next_audio && self.refresh_audio() {
             self.emit(false);
         }
+        self.check_alive(now);
         if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
             self.emit(true); // heartbeat: lets the shell notice a dead helper
         }
@@ -416,7 +482,7 @@ impl Daemon {
             self.running = false;
             return;
         }
-        let deadline = if self.session.is_some() { self.next_audio } else { self.next_discover };
+        let deadline = if self.session.is_some() { self.next_audio.min(self.probe_due()) } else { self.next_discover };
         let timeout = deadline.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(200), HEARTBEAT);
 
         let aap = self.session.as_ref().and_then(|s| s.sock.as_ref()).map(|s| s.as_raw_fd());
@@ -509,7 +575,7 @@ mod tests {
     use super::*;
     use crate::audio::tests::{ADDR, DEV_ID, add_recorder, fixture};
     use crate::l2cap::seqpacket_pair;
-    use crate::proto::tests::{pods, with_state_dir};
+    use crate::proto::tests::{pods, sent, with_state_dir};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -731,6 +797,67 @@ mod tests {
             let last = out.lines().last().unwrap().clone();
             assert_eq!((last["connected"].as_bool(), last.get("audio")), (Some(false), None));
             assert!(d.session.is_none());
+        });
+    }
+
+    #[test]
+    fn quiet_airpods_are_asked_and_silent_ones_reconnected() {
+        with_state_dir(|dir| {
+            let (mut d, out, peer) = daemon(dir, shared(Default::default()));
+            let ago = |t: Duration| Instant::now().checked_sub(t).unwrap();
+            let notifications = "040004000f00ffffffff";
+
+            // A quiet channel gets asked for its state, and answering resets the count.
+            d.step();
+            assert!(sent(&peer).is_empty(), "no probe while packets are recent");
+            d.last_rx = ago(PROBE_IDLE);
+            d.step();
+            assert_eq!(sent(&peer), [notifications]);
+            let ear = b"\x04\x00\x04\x00\x06\x00\x00\x01";
+            unsafe { libc::send(peer.as_raw_fd(), ear.as_ptr() as *const libc::c_void, ear.len(), 0) };
+            d.probe_at = Instant::now(); // the answer came within PROBE_WAIT
+            d.step();
+            assert_eq!(d.probes, 0);
+
+            // A silenced channel: ask, then repeat the handshake, then reconnect.
+            d.last_rx = ago(PROBE_IDLE);
+            d.step();
+            assert_eq!(sent(&peer), [notifications]);
+            d.probe_at = ago(PROBE_WAIT);
+            d.step();
+            assert_eq!(
+                sent(&peer),
+                ["00000400010002000000000000000000", "040004004d00d70000000000000000", notifications]
+            );
+            assert!(d.session.is_some());
+            // A handshake ack alone doesn't count as an answer.
+            let ack = b"\x01\x00\x04\x00\x00\x00";
+            unsafe { libc::send(peer.as_raw_fd(), ack.as_ptr() as *const libc::c_void, ack.len(), 0) };
+            d.probe_at = Instant::now();
+            d.step();
+            assert!(d.session.is_some());
+            assert_eq!(d.probes, 2);
+            d.probe_at = ago(PROBE_WAIT);
+            d.step();
+            assert!(d.session.is_none());
+            assert_eq!(out.lines().last().unwrap()["connected"], false);
+        });
+    }
+
+    #[test]
+    fn an_answer_waiting_past_the_deadline_still_counts() {
+        with_state_dir(|dir| {
+            let (mut d, _out, peer) = daemon(dir, shared(Default::default()));
+            // Asked for state; the answer arrived, but the loop was busy until
+            // after the deadline.
+            d.probes = 1;
+            d.probe_at = Instant::now().checked_sub(PROBE_WAIT).unwrap();
+            let ear = b"\x04\x00\x04\x00\x06\x00\x00\x01";
+            unsafe { libc::send(peer.as_raw_fd(), ear.as_ptr() as *const libc::c_void, ear.len(), 0) };
+            d.check_alive(Instant::now());
+            assert_eq!(d.probes, 0);
+            assert!(sent(&peer).is_empty(), "no handshake repeated");
+            assert!(d.session.is_some());
         });
     }
 
