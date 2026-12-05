@@ -321,10 +321,12 @@ impl Session {
             )),
         };
         let Some(value) = value else { return false };
-        self.reported.insert(s.name.to_string());
+        // A first report changes the snapshot even when it matches the value
+        // set here: the setting is now supported and no longer assumed.
+        let first = self.reported.insert(s.name.to_string());
         let changed = self.settings.get(s.name) != Some(&value);
         self.settings.insert(s.name.to_string(), value);
-        changed
+        first || changed
     }
 
     fn battery(&mut self, body: &[u8]) -> bool {
@@ -1116,8 +1118,9 @@ pub(crate) mod tests {
             let snap = s.snapshot();
             assert_eq!(snap["settings"]["mic_mode"], "left");
             assert_eq!(snap["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"]));
-            // Echoed back: confirmed.
-            s.handle(&pkt("04000400 0900 01 02000000"));
+            // Echoed back: confirmed, which is a change to publish.
+            assert!(s.handle(&pkt("04000400 0900 01 02000000")));
+            assert!(!s.handle(&pkt("04000400 0900 01 02000000")));
             assert_eq!(s.snapshot()["assumed"], json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle"]));
             let mut again = Session::new(pods());
             again.handle(&pkt("04000400 0900 0d 02000000"));
