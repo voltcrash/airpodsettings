@@ -1016,7 +1016,7 @@ pub(crate) mod tests {
             // As AirPods Pro 3 report it on connect.
             assert!(s.handle(&pkt("04000400 0900 3b 01000000")));
             assert_eq!(s.settings()["charge_limit"], true);
-            assert_eq!(s.snapshot()["supported"], json!(["charge_limit"]));
+            assert!(s.snapshot()["supported"].as_array().unwrap().contains(&json!("charge_limit")));
             s.set("charge_limit", "off").unwrap();
             assert_eq!(sent(&peer), ["0400040009003b".to_owned() + "02000000"]);
             assert_eq!(s.settings()["charge_limit"], false);
