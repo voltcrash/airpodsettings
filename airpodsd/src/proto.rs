@@ -625,10 +625,12 @@ fn save_keys(address: &str, keys: &Keys) {
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let data = json!({"irk": hex(&keys.irk), "enc": hex(&keys.enc)}).to_string();
+    // A fresh file, so the mode applies: one left over from a crash could be
+    // readable by others.
+    let _ = fs::remove_file(&tmp);
     let r = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .and_then(|mut f| f.write_all(data.as_bytes()))
@@ -726,6 +728,12 @@ pub(crate) mod tests {
         with_state_dir(|_| {
             let mut s = Session::new(pods());
             assert_eq!(s.keys, None);
+            // A readable temp file left behind by a crash doesn't leak them.
+            let mut tmp = keys_path(&s.dev.address).into_os_string();
+            tmp.push(".tmp");
+            fs::create_dir_all(keys_path(&s.dev.address).parent().unwrap()).unwrap();
+            fs::write(&tmp, "old").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
             let irk = "00112233445566778899aabbccddeeff";
             let enc = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
             let reply = format!("04000400 3100 02 01001000 {irk} 04001000 {enc}");
