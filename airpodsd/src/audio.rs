@@ -551,18 +551,4 @@ pub(crate) mod tests {
                              "recording": [], "wireplumber": true, "profiles": ["a2dp"]})
         );
     }
-
-    /// Compare against the Python helper on real `pw-dump` output:
-    /// AIRPODSD_PW_DUMP=<dump.json> AIRPODSD_ADDRESS=<addr> cargo test -- --ignored --nocapture print_audio_link
-    #[test]
-    #[ignore]
-    fn print_audio_link() {
-        let path = std::env::var("AIRPODSD_PW_DUMP").expect("AIRPODSD_PW_DUMP");
-        let address = std::env::var("AIRPODSD_ADDRESS").unwrap_or_else(|_| ADDR.into());
-        let dump: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let g = Graph::from_pw_dump(&dump);
-        let target = |k| g.profile_target(&address, k).ok();
-        println!("AUDIO {}", serde_json::to_string(&g.audio_link(&address)).unwrap());
-        println!("TARGET {}", serde_json::to_string(&json!([target("a2dp"), target("headset")])).unwrap());
-    }
 }
