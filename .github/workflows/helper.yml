@@ -1,0 +1,112 @@
+name: helper
+
+on:
+  # Branches of this repo build on push (their PRs show those checks); pull
+  # requests only build here when they come from a fork.
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 keeps the glibc floor low (the binaries need 2.34) so they run on
+          # Debian 12, Ubuntu 22.04 and anything newer.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: airpodsd
+    steps:
+      - name: Check out
+        # This repository uses SHA-256 object ids, which actions/checkout
+        # can't fetch: it starts from a SHA-1 repository.
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Install PipeWire and libclang
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libclang-dev clang pkg-config pipewire
+
+      - name: Use PipeWire 1.0 headers over 22.04's library
+        # 22.04's PipeWire 0.3.48 headers are too old for the Rust bindings.
+        # Compile against 24.04's headers but keep linking against 22.04's
+        # libpipewire, so a function missing there fails the link here
+        # instead of on a user's machine.
+        working-directory: .
+        run: |
+          case "$(dpkg --print-architecture)" in
+            amd64) mirror=http://archive.ubuntu.com/ubuntu ;;
+            *) mirror=http://ports.ubuntu.com/ubuntu-ports ;;
+          esac
+          d="$RUNNER_TEMP/noble"
+          mkdir -p "$d/lists/partial" "$d/cache/archives/partial" "$d/debs"
+          echo "deb $mirror noble main universe" > "$d/noble.list"
+          opts="-o Dir::Etc::SourceList=$d/noble.list -o Dir::Etc::SourceParts=/dev/null -o Dir::State::Lists=$d/lists -o Dir::Cache=$d/cache"
+          sudo apt-get $opts update -qq
+          (cd "$d/debs" && apt-get $opts download libpipewire-0.3-dev libspa-0.2-dev)
+          root="$RUNNER_TEMP/pw-headers"
+          for deb in "$d"/debs/*.deb; do dpkg-deb -x "$deb" "$root"; done
+          pc=$(dirname "$(find "$root" -name libpipewire-0.3.pc)")
+          sed -i "s|^includedir=.*|includedir=$root/usr/include|" "$pc"/*.pc
+          echo "PKG_CONFIG_PATH=$pc" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH=$pc pkg-config --modversion --cflags --libs libpipewire-0.3
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: airpodsd
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Live PipeWire graph
+        # A bare PipeWire daemon: checks the native bindings against this
+        # distro's libpipewire by comparing the mirrored graph with pw-dump.
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          pipewire &
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
+          cargo test --locked live_graph_matches_pw_dump -- --ignored --nocapture
+
+      - name: Release build
+        run: |
+          cargo build --release --locked
+          cp target/release/airpodsd "airpodsd-${{ matrix.arch }}"
+          ./airpodsd-${{ matrix.arch }} help | head -1
+          ls -l "airpodsd-${{ matrix.arch }}"
+          echo "glibc symbols needed:"
+          objdump -T "airpodsd-${{ matrix.arch }}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          ldd "airpodsd-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airpodsd-${{ matrix.arch }}
+          path: airpodsd/airpodsd-${{ matrix.arch }}
+          if-no-files-found: error
