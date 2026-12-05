@@ -2,6 +2,7 @@
 
 mod audio;
 mod bluez;
+mod daemon;
 mod l2cap;
 mod proto;
 mod pw;

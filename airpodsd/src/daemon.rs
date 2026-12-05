@@ -1,0 +1,815 @@
+//! The long-running helper: keeps the AAP channel open, prints one JSON
+//! state line per change (plus a heartbeat), and answers commands on a Unix
+//! socket.
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value, json};
+
+use crate::audio;
+use crate::bluez;
+use crate::proto::{Device, Error, Session};
+use crate::pw::Shared;
+use crate::util::{self, log};
+
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+pub const DISCOVER: Duration = Duration::from_secs(4);
+pub const AUDIO_POLL: Duration = Duration::from_secs(3);
+/// How long to let a burst of PipeWire changes settle before re-reading.
+const AUDIO_SETTLE: Duration = Duration::from_millis(50);
+const SCHEMA: u32 = 1;
+
+pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
+
+fn reply_error(msg: impl Into<String>) -> Value {
+    json!({"ok": false, "error": msg.into()})
+}
+
+// ── Signals ───────────────────────────────────────────────────────────────────
+
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        unsafe { libc::write(fd, b"s".as_ptr() as *const libc::c_void, 1) };
+    }
+}
+
+/// A non-blocking, close-on-exec pipe: (read end, write end).
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Route SIGTERM/SIGINT into a pipe the loop polls, so the daemon removes its
+/// socket on the way out. Returns the read end.
+pub fn catch_signals() -> io::Result<OwnedFd> {
+    let (rx, tx) = pipe()?;
+    SIGNAL_PIPE.store(tx.as_raw_fd(), Ordering::Relaxed);
+    std::mem::forget(tx); // lives as long as the process
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+    Ok(rx)
+}
+
+/// Get SIGTERM when the shell that started us dies.
+pub fn die_with_parent() {
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+}
+
+fn drain(fd: RawFd) {
+    let mut buf = [0u8; 256];
+    while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+}
+
+// ── Daemon ────────────────────────────────────────────────────────────────────
+
+pub struct Daemon {
+    prefer: Option<String>,
+    pub session: Option<Session>,
+    pub status: String,
+    pub error: String,
+    pub bt_powered: bool,
+    pub next_discover: Instant,
+    backoff: Duration,
+    last_emit: String,
+    last_emit_at: Instant,
+    pub running: bool,
+    pub audio: Option<Value>,
+    pub next_audio: Instant,
+    server: UnixListener,
+    owner_token: String,
+    graph: Shared,
+    /// PipeWire thread -> loop: "the graph changed".
+    wake: Option<OwnedFd>,
+    signals: Option<OwnedFd>,
+    pub wpctl: String,
+    pub find: Finder,
+    pub out: Box<dyn Write + Send>,
+}
+
+impl Daemon {
+    pub fn new(
+        prefer: Option<String>,
+        graph: Shared,
+        wake: Option<OwnedFd>,
+        signals: Option<OwnedFd>,
+    ) -> io::Result<Daemon> {
+        let (server, owner_token) = {
+            let _lock = util::socket_lock()?;
+            take_over(&util::socket_path())?
+        };
+        let now = Instant::now();
+        Ok(Daemon {
+            prefer,
+            session: None,
+            status: "starting".into(),
+            error: String::new(),
+            bt_powered: true,
+            next_discover: now,
+            backoff: DISCOVER,
+            last_emit: String::new(),
+            last_emit_at: now,
+            running: true,
+            audio: None,
+            next_audio: now,
+            server,
+            owner_token,
+            graph,
+            wake,
+            signals,
+            wpctl: "wpctl".into(),
+            find: bluez::find_airpods,
+            out: Box::new(io::stdout()),
+        })
+    }
+
+    // Output --------------------------------------------------------------------
+
+    pub fn state(&self) -> Value {
+        let mut base = Map::new();
+        base.insert("type".into(), "state".into());
+        base.insert("schema".into(), SCHEMA.into());
+        base.insert("status".into(), self.status.clone().into());
+        base.insert("error".into(), self.error.clone().into());
+        base.insert("bluetooth".into(), self.bt_powered.into());
+        match &self.session {
+            Some(s) => {
+                base.extend(s.snapshot());
+                base.insert("audio".into(), self.audio.clone().unwrap_or(Value::Null));
+            }
+            None => {
+                base.insert("connected".into(), false.into());
+            }
+        }
+        Value::Object(base)
+    }
+
+    pub fn emit(&mut self, force: bool) {
+        let line = serde_json::to_string(&self.state()).expect("state is JSON");
+        let now = Instant::now();
+        if !force && line == self.last_emit && now - self.last_emit_at < HEARTBEAT {
+            return;
+        }
+        self.last_emit = line;
+        self.last_emit_at = now;
+        let r = self
+            .out
+            .write_all(self.last_emit.as_bytes())
+            .and_then(|_| self.out.write_all(b"\n"))
+            .and_then(|_| self.out.flush());
+        if r.is_err() {
+            // Our reader (the shell) is gone.
+            self.running = false;
+        }
+    }
+
+    // Connection management -------------------------------------------------------
+
+    pub fn drop_session(&mut self, reason: &str) {
+        if let Some(s) = &mut self.session {
+            s.close();
+        }
+        self.session = None;
+        self.audio = None;
+        if !reason.is_empty() {
+            log!("disconnected: {reason}");
+        }
+        self.next_discover = Instant::now() + Duration::from_secs(1);
+    }
+
+    fn discover(&mut self) {
+        let (dev, powered) = (self.find)(self.prefer.as_deref());
+        self.bt_powered = powered;
+        let Some(dev) = dev.filter(|_| powered) else {
+            self.status = if powered { "no_device" } else { "bluetooth_off" }.into();
+            self.error.clear();
+            self.next_discover = Instant::now() + DISCOVER;
+            return;
+        };
+        let mut session = Session::new(dev);
+        self.status = "connecting".into();
+        self.emit(false);
+        if let Err(e) = session.open() {
+            self.status = "error".into();
+            self.error = format!("Could not open the AirPods control channel: {}", util::strerror(&e));
+            log!("{}", self.error);
+            self.next_discover = Instant::now() + self.backoff;
+            self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
+            return;
+        }
+        log!("connected to {} {}", session.dev.name, session.dev.address);
+        self.session = Some(session);
+        self.status = "connected".into();
+        self.error.clear();
+        self.backoff = DISCOVER;
+        self.next_audio = Instant::now();
+    }
+
+    /// Re-read the audio link. Returns true when it changed.
+    pub fn refresh_audio(&mut self) -> bool {
+        self.next_audio = Instant::now() + AUDIO_POLL;
+        let Some(s) = &self.session else { return false };
+        let audio = crate::pw::lock(&self.graph).audio_link(&s.dev.address);
+        let changed = audio != self.audio;
+        self.audio = audio;
+        changed
+    }
+
+    fn on_aap(&mut self) {
+        let mut changed = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            let Some(sock) = self.session.as_ref().and_then(|s| s.sock.as_ref()) else { return };
+            match sock.recv(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.drop_session(&util::os_error_text(&e));
+                    self.emit(true);
+                    return;
+                }
+                Ok(0) => {
+                    self.drop_session("channel closed");
+                    self.emit(true);
+                    return;
+                }
+                Ok(n) => changed |= self.session.as_mut().unwrap().handle(&buf[..n]),
+            }
+        }
+        if changed {
+            self.emit(false);
+        }
+    }
+
+    // Commands --------------------------------------------------------------------
+
+    fn read_request(conn: &UnixStream) -> Result<(String, Vec<String>), String> {
+        conn.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| util::os_error_text(&e))?;
+        let mut buf = Vec::new();
+        let mut reader = BufReader::new(conn).take(65536);
+        reader.read_until(b'\n', &mut buf).map_err(|e| util::os_error_text(&e))?;
+        let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
+        let text = if text.is_empty() { "{}" } else { &text };
+        let req: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let Some(req) = req.as_object() else { return Err("request must be a JSON object".into()) };
+        let as_text = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+            Value::Null => "None".into(),
+            other => other.to_string(),
+        };
+        let cmd = req.get("cmd").map(as_text).unwrap_or_default();
+        let args = match req.get("args") {
+            None => Vec::new(),
+            Some(Value::Array(a)) => a.iter().map(as_text).collect(),
+            Some(_) => return Err("args must be a list".into()),
+        };
+        Ok((cmd, args))
+    }
+
+    fn on_client(&mut self, mut conn: UnixStream) {
+        let reply = match Self::read_request(&conn) {
+            Ok((cmd, args)) => self.command(&cmd, &args),
+            Err(e) => reply_error(e),
+        };
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut text = serde_json::to_string(&reply).expect("reply is JSON");
+        text.push('\n');
+        let _ = conn.write_all(text.as_bytes());
+        drop(conn);
+        if reply["ok"] == true && reply["changed"] == true {
+            self.emit(false);
+        }
+    }
+
+    pub fn command(&mut self, cmd: &str, args: &[String]) -> Value {
+        match cmd {
+            "quit" => {
+                self.running = false;
+                return json!({"ok": true});
+            }
+            "status" => return json!({"ok": true, "state": self.state()}),
+            "reconnect" => {
+                self.drop_session("reconnect requested");
+                self.next_discover = Instant::now();
+                return json!({"ok": true});
+            }
+            _ => {}
+        }
+        if self.session.is_none() {
+            return reply_error("No AirPods connected");
+        }
+        let r = match cmd {
+            "audio" => self.audio_command(args),
+            "mode" => self.mode(args),
+            "cycle" => self.session.as_mut().unwrap().cycle().map(|m| json!({"ok": true, "changed": true, "mode": m})),
+            "set" => self.set(args),
+            "settings" => Ok(json!({"ok": true, "settings": self.session.as_ref().unwrap().settings()})),
+            _ => return reply_error(format!("unknown command '{cmd}'")),
+        };
+        match r {
+            Ok(v) => v,
+            Err(Error::Usage(msg)) => reply_error(msg),
+            Err(Error::Io(e)) => {
+                let text = util::os_error_text(&e);
+                self.drop_session(&text);
+                reply_error(format!("Lost the AirPods connection: {text}"))
+            }
+        }
+    }
+
+    fn mode(&mut self, args: &[String]) -> Result<Value, Error> {
+        let Some(mode) = args.first() else {
+            return Err(Error::Usage("usage: mode off|anc|transparency|adaptive".into()));
+        };
+        self.session.as_mut().unwrap().set("listening_mode", mode)?;
+        Ok(json!({"ok": true, "changed": true, "mode": mode}))
+    }
+
+    fn set(&mut self, args: &[String]) -> Result<Value, Error> {
+        if args.len() < 2 {
+            return Err(Error::Usage("usage: set <setting> <value>".into()));
+        }
+        self.session.as_mut().unwrap().set(&args[0], &args[1..].join(" "))?;
+        Ok(json!({"ok": true, "changed": true}))
+    }
+
+    fn switch_profile(&self, kind: &str) -> Result<(), Error> {
+        let address = &self.session.as_ref().unwrap().dev.address;
+        let target = {
+            let graph = crate::pw::lock(&self.graph);
+            if !graph.connected {
+                return Err(Error::Usage("Could not read PipeWire (is it running?)".into()));
+            }
+            graph.profile_target(address, kind)
+        };
+        let (device, index) = target.map_err(Error::Usage)?;
+        audio::set_profile(&self.wpctl, device, index).map_err(Error::Usage)
+    }
+
+    fn audio_command(&mut self, args: &[String]) -> Result<Value, Error> {
+        if args.is_empty() {
+            let changed = self.refresh_audio();
+            let Some(audio) = &self.audio else {
+                return Err(Error::Usage("PipeWire has no audio device for the AirPods".into()));
+            };
+            return Ok(json!({"ok": true, "audio": audio, "changed": changed}));
+        }
+        match (args[0].as_str(), args.len()) {
+            ("keep_quality", 2) => {
+                let value = args[1].to_lowercase();
+                if value != "on" && value != "off" {
+                    return Err(Error::Usage("keep_quality takes on/off".into()));
+                }
+                audio::set_keep_quality(&self.wpctl, value == "on").map_err(Error::Usage)?;
+                // With the switch off, WirePlumber no longer moves the AirPods
+                // back from headset mode by itself, so do it now.
+                if value == "on" {
+                    self.refresh_audio();
+                    if self.audio.as_ref().is_some_and(|a| a["profile"] == "headset") {
+                        self.switch_profile("a2dp")?;
+                    }
+                }
+            }
+            ("profile", 2) => {
+                if args[1] != "a2dp" && args[1] != "headset" {
+                    return Err(Error::Usage("profile takes a2dp or headset".into()));
+                }
+                self.switch_profile(&args[1])?;
+            }
+            _ => return Err(Error::Usage("usage: audio [keep_quality on|off | profile a2dp|headset]".into())),
+        }
+        self.refresh_audio();
+        Ok(json!({"ok": true, "changed": true}))
+    }
+
+    // Main loop -------------------------------------------------------------------
+
+    /// One pass of the loop: due work, then wait up to the next deadline for
+    /// a socket, the PipeWire thread or a signal.
+    pub fn step(&mut self) {
+        let now = Instant::now();
+        if self.session.is_none() && now >= self.next_discover {
+            self.discover();
+            self.emit(false);
+        }
+        if self.session.is_some() && now >= self.next_audio && self.refresh_audio() {
+            self.emit(false);
+        }
+        if now.saturating_duration_since(self.last_emit_at) >= HEARTBEAT {
+            self.emit(true); // heartbeat: lets the shell notice a dead helper
+        }
+        if unsafe { libc::getppid() } == 1 {
+            self.running = false;
+            return;
+        }
+        let deadline = if self.session.is_some() { self.next_audio } else { self.next_discover };
+        let timeout = deadline.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(200), HEARTBEAT);
+
+        let aap = self.session.as_ref().and_then(|s| s.sock.as_ref()).map(|s| s.as_raw_fd());
+        let fds_in = [
+            Some(self.server.as_raw_fd()),
+            aap,
+            self.wake.as_ref().map(|f| f.as_raw_fd()),
+            self.signals.as_ref().map(|f| f.as_raw_fd()),
+        ];
+        let mut fds: Vec<libc::pollfd> =
+            fds_in.iter().map(|fd| libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 }).collect();
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis() as i32) };
+        if n <= 0 {
+            return;
+        }
+        let ready = |i: usize| fds[i].revents != 0;
+        if ready(3) {
+            drain(fds[3].fd);
+            self.running = false;
+            return;
+        }
+        if ready(2) {
+            drain(fds[2].fd);
+            let soon = Instant::now() + AUDIO_SETTLE;
+            if soon < self.next_audio {
+                self.next_audio = soon;
+            }
+        }
+        if ready(0) {
+            if let Ok((conn, _)) = self.server.accept() {
+                let _ = conn.set_nonblocking(false);
+                self.on_client(conn);
+            }
+        }
+        if ready(1) {
+            self.on_aap();
+        }
+    }
+
+    pub fn run(&mut self) {
+        let _ = self.server.set_nonblocking(true);
+        self.emit(true);
+        while self.running {
+            self.step();
+        }
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.drop_session("");
+        // A newer daemon may have taken the path over; leave its socket alone.
+        if let Ok(_lock) = util::socket_lock() {
+            if fs::read_to_string(util::owner_path()).ok().as_deref() == Some(self.owner_token.as_str()) {
+                let _ = fs::remove_file(util::socket_path());
+                let _ = fs::remove_file(util::owner_path());
+            }
+        }
+    }
+}
+
+/// Take over from an older daemon (e.g. one left behind by a shell reload),
+/// then listen. Returns the listener and this daemon's ownership token.
+fn take_over(path: &std::path::Path) -> io::Result<(UnixListener, String)> {
+    if let Ok(mut c) = UnixStream::connect(path) {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
+        if c.write_all(b"{\"cmd\":\"quit\"}\n").is_ok() {
+            let _ = c.read(&mut [0u8; 256]);
+        }
+        drop(c);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let server = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    // Ownership token: inode numbers can be reused after unlink, so the
+    // socket is only ever removed by the daemon whose token is recorded.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let token = format!("{}-{}", std::process::id(), nanos);
+    fs::write(util::owner_path(), &token)?;
+    server.set_nonblocking(true)?;
+    Ok((server, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::tests::{ADDR, DEV_ID, add_recorder, fixture};
+    use crate::l2cap::seqpacket_pair;
+    use crate::proto::tests::{pods, with_state_dir};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    /// Shared buffer standing in for stdout.
+    #[derive(Clone, Default)]
+    struct Out(Arc<Mutex<Vec<u8>>>);
+    impl Write for Out {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Out {
+        fn lines(&self) -> Vec<Value> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    fn no_device(_: Option<&str>) -> (Option<Device>, bool) {
+        (None, true)
+    }
+    fn bt_off(_: Option<&str>) -> (Option<Device>, bool) {
+        (None, false)
+    }
+
+    /// A fake wpctl that logs its argv and fails while `wpctl.fail` exists.
+    fn fake_wpctl(dir: &Path) -> String {
+        let path = dir.join("wpctl");
+        let log = dir.join("wpctl.log");
+        let fail = dir.join("wpctl.fail");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ -e '{}' ] && {{ echo 'wpctl: boom' >&2; exit 1; }}\nexit 0\n",
+                log.display(),
+                fail.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path.display().to_string()
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        let log = dir.join("wpctl.log");
+        let lines = fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect();
+        let _ = fs::remove_file(&log);
+        lines
+    }
+
+    fn daemon(dir: &Path, graph: Shared) -> (Daemon, Out, OwnedFd) {
+        let mut d = Daemon::new(None, graph, None, None).unwrap();
+        let out = Out::default();
+        d.out = Box::new(out.clone());
+        d.wpctl = fake_wpctl(dir);
+        d.find = no_device;
+        let mut s = Session::new(pods());
+        let (a, b) = seqpacket_pair();
+        s.sock = Some(a);
+        d.session = Some(s);
+        d.status = "connected".into();
+        (d, out, b)
+    }
+
+    fn shared(g: crate::audio::Graph) -> Shared {
+        Arc::new(Mutex::new(g))
+    }
+
+    fn set_graph(graph: &Shared, g: crate::audio::Graph) {
+        *graph.lock().unwrap() = g;
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn audio_prints_the_link_and_state_carries_it() {
+        with_state_dir(|dir| {
+            let graph = shared(fixture("a2dp", "aac", Some(true)));
+            let (mut d, _out, _peer) = daemon(dir, graph.clone());
+            let r = d.command("audio", &[]);
+            assert_eq!(r["ok"], true);
+            assert_eq!(r["audio"]["codec"], "aac");
+            assert_eq!(r["changed"], true);
+            assert_eq!(d.state()["audio"]["profile"], "a2dp");
+            set_graph(&graph, fixture("headset", "msbc", Some(true)));
+            assert_eq!(d.command("audio", &[])["changed"], true, "a change is reported so the daemon publishes it");
+            assert_eq!(d.command("audio", &[])["changed"], false);
+        });
+    }
+
+    #[test]
+    fn keep_quality_commands() {
+        with_state_dir(|dir| {
+            let graph = shared(fixture("a2dp", "aac", Some(true)));
+            let (mut d, _out, _peer) = daemon(dir, graph.clone());
+            let key = audio::AUTOSWITCH_KEY;
+            assert_eq!(d.command("audio", &args(&["keep_quality", "on"]))["ok"], true);
+            assert_eq!(calls(dir), [format!("settings --save {key} false")], "A2DP: only saves the setting");
+
+            set_graph(&graph, fixture("headset", "msbc", Some(true)));
+            assert_eq!(d.command("audio", &args(&["keep_quality", "ON"]))["ok"], true);
+            assert_eq!(calls(dir), [format!("settings --save {key} false"), format!("set-profile {DEV_ID} 1")]);
+
+            assert_eq!(d.command("audio", &args(&["keep_quality", "off"])), json!({"ok": true, "changed": true}));
+            assert_eq!(calls(dir), [format!("settings --save {key} true")], "off: no profile change");
+        });
+    }
+
+    #[test]
+    fn profile_commands() {
+        with_state_dir(|dir| {
+            let graph = shared(fixture("a2dp", "aac", Some(true)));
+            let (mut d, _out, _peer) = daemon(dir, graph.clone());
+            assert_eq!(d.command("audio", &args(&["profile", "headset"]))["ok"], true);
+            assert_eq!(calls(dir), [format!("set-profile {DEV_ID} 4")]);
+            for bad in [&["profile", "bogus"][..], &["keep_quality", "maybe"], &["volume"], &["profile"]] {
+                assert_eq!(d.command("audio", &args(bad))["ok"], false, "{bad:?}");
+            }
+            assert!(calls(dir).is_empty());
+
+            fs::write(dir.join("wpctl.fail"), "").unwrap();
+            let r = d.command("audio", &args(&["keep_quality", "on"]));
+            fs::remove_file(dir.join("wpctl.fail")).unwrap();
+            assert_eq!(r, json!({"ok": false, "error": "wpctl: boom"}));
+            calls(dir);
+
+            let mut other = fixture("a2dp", "aac", Some(true));
+            other
+                .devices
+                .get_mut(&DEV_ID)
+                .unwrap()
+                .props
+                .insert("api.bluez5.address".into(), "AA:BB:CC:DD:EE:FF".into());
+            set_graph(&graph, other);
+            let r = d.command("audio", &args(&["profile", "headset"]));
+            assert_eq!(r["error"], "The AirPods have no headset profile in PipeWire");
+            assert_eq!(d.command("audio", &[])["error"], "PipeWire has no audio device for the AirPods");
+
+            set_graph(&graph, crate::audio::Graph::default());
+            assert_eq!(
+                d.command("audio", &args(&["profile", "a2dp"]))["error"],
+                "Could not read PipeWire (is it running?)"
+            );
+            assert!(calls(dir).is_empty());
+        });
+    }
+
+    #[test]
+    fn settings_commands() {
+        with_state_dir(|dir| {
+            let (mut d, _out, peer) = daemon(dir, shared(fixture("a2dp", "aac", Some(true))));
+            assert_eq!(
+                d.command("mode", &args(&["Transparency"])),
+                json!({"ok": true, "changed": true, "mode": "Transparency"})
+            );
+            assert_eq!(
+                d.command("set", &args(&["listening_cycle", "transparency", "anc"])),
+                json!({"ok": true, "changed": true})
+            );
+            assert_eq!(d.command("cycle", &[])["mode"], "anc");
+            assert_eq!(d.command("settings", &[])["settings"]["listening_mode"], "anc");
+            assert_eq!(d.command("mode", &[])["error"], "usage: mode off|anc|transparency|adaptive");
+            assert_eq!(d.command("set", &args(&["volume_swipe"]))["error"], "usage: set <setting> <value>");
+            assert_eq!(d.command("frobnicate", &[])["error"], "unknown command 'frobnicate'");
+            // The peer hangs up: the next send fails and the link is dropped.
+            drop(peer);
+            let r = d.command("set", &args(&["volume_swipe", "on"]));
+            let err = r["error"].as_str().unwrap();
+            assert!(err.starts_with("Lost the AirPods connection: [Errno "), "{err}");
+            assert!(d.session.is_none() && d.audio.is_none());
+            assert_eq!(d.command("mode", &args(&["anc"]))["error"], "No AirPods connected");
+            assert_eq!(d.state()["connected"], false);
+            assert!(d.state().get("audio").is_none());
+        });
+    }
+
+    #[test]
+    fn loop_publishes_pipewire_changes_and_packets() {
+        with_state_dir(|dir| {
+            let graph = shared(fixture("a2dp", "aac", Some(true)));
+            let (mut d, out, peer) = daemon(dir, graph.clone());
+            let (wake_rx, wake_tx) = pipe().unwrap();
+            d.wake = Some(wake_rx);
+            d.emit(true);
+            d.step();
+            assert_eq!(out.lines().last().unwrap()["audio"]["codec"], "aac");
+
+            // WirePlumber switched because an app records: the PipeWire thread pokes.
+            let mut g = fixture("headset", "lc3_a127", Some(true));
+            add_recorder(&mut g, "Helium", "running");
+            set_graph(&graph, g);
+            let start = Instant::now();
+            unsafe { libc::write(wake_tx.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
+            while out.lines().last().unwrap()["audio"]["codec"] != "lc3_a127" {
+                assert!(start.elapsed() < Duration::from_secs(1), "published within a second, not a poll interval");
+                d.step();
+            }
+            assert_eq!(out.lines().last().unwrap()["audio"]["recording"][0]["app"], "Helium");
+
+            // An AAP packet from the AirPods.
+            let pkt = b"\x04\x00\x04\x00\x09\x00\x0d\x02\x00\x00\x00";
+            unsafe { libc::send(peer.as_raw_fd(), pkt.as_ptr() as *const libc::c_void, pkt.len(), 0) };
+            d.step();
+            assert_eq!(out.lines().last().unwrap()["settings"]["listening_mode"], "anc");
+
+            // The AirPods go away.
+            drop(peer);
+            d.step();
+            let last = out.lines().last().unwrap().clone();
+            assert_eq!((last["connected"].as_bool(), last.get("audio")), (Some(false), None));
+            assert!(d.session.is_none());
+        });
+    }
+
+    #[test]
+    fn discovery_statuses() {
+        with_state_dir(|_| {
+            let mut d = Daemon::new(None, shared(Default::default()), None, None).unwrap();
+            let out = Out::default();
+            d.out = Box::new(out.clone());
+            d.find = bt_off;
+            d.step();
+            assert_eq!(out.lines().last().unwrap()["status"], "bluetooth_off");
+            assert_eq!(out.lines().last().unwrap()["bluetooth"], false);
+            d.find = no_device;
+            d.next_discover = Instant::now();
+            d.step();
+            let last = out.lines().last().unwrap().clone();
+            assert_eq!(
+                last,
+                json!({"type": "state", "schema": 1, "status": "no_device", "error": "", "bluetooth": true, "connected": false})
+            );
+        });
+    }
+
+    #[test]
+    fn socket_round_trip_and_takeover() {
+        with_state_dir(|_| {
+            let mut old = Daemon::new(None, shared(Default::default()), None, None).unwrap();
+            old.find = no_device;
+            old.out = Box::new(Out::default());
+            let path = util::socket_path();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            let handle = std::thread::spawn(move || {
+                old.run();
+                old
+            });
+            // A client command over the socket.
+            let mut c = UnixStream::connect(&path).unwrap();
+            c.write_all(b"{\"cmd\": \"status\", \"args\": []}\n").unwrap();
+            let mut reply = String::new();
+            BufReader::new(&c).read_line(&mut reply).unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["state"]["type"], "state");
+            // A new daemon asks the old one to quit and takes the path over.
+            let new = Daemon::new(None, shared(Default::default()), None, None).unwrap();
+            let old = handle.join().unwrap();
+            assert!(!old.running);
+            assert!(path.exists(), "the old daemon left the new daemon's socket alone");
+            assert_eq!(fs::read_to_string(util::owner_path()).unwrap(), new.owner_token);
+            let mut new = new;
+            new.running = false;
+            new.run();
+            assert!(!path.exists(), "the owner removes its socket on exit");
+        });
+    }
+
+    #[test]
+    fn bad_requests_get_errors() {
+        with_state_dir(|dir| {
+            let (mut d, _out, _peer) = daemon(dir, shared(Default::default()));
+            for (req, want) in [
+                ("[1]\n", "request must be a JSON object"),
+                ("{\"cmd\": \"set\", \"args\": \"x\"}\n", "args must be a list"),
+            ] {
+                let (mut a, b) = UnixStream::pair().unwrap();
+                a.write_all(req.as_bytes()).unwrap();
+                d.on_client(b);
+                let mut reply = String::new();
+                BufReader::new(&a).read_line(&mut reply).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), json!({"ok": false, "error": want}));
+            }
+            let (mut a, b) = UnixStream::pair().unwrap();
+            a.write_all(b"not json\n").unwrap();
+            d.on_client(b);
+            let mut reply = String::new();
+            BufReader::new(&a).read_line(&mut reply).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], false);
+            assert_eq!(ADDR, pods().address);
+        });
+    }
+}
