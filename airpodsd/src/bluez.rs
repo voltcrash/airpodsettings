@@ -1,11 +1,14 @@
 //! Finding the connected AirPods through BlueZ (via `busctl`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::proto::{AAP_UUID, APPLE_VENDOR, Device, product};
-use crate::util;
+use crate::proto::{AAP_UUID, APPLE_VENDOR, Device, product, save_alias};
+use crate::util::{self, log};
 
 /// Python truthiness of a decoded JSON value.
 pub fn truthy(v: &Value) -> bool {
@@ -141,6 +144,46 @@ pub fn set_alias(address: &str, name: &str) -> bool {
         ok &= out.is_ok_and(|o| o.success);
     }
     ok
+}
+
+/// Sets BlueZ aliases on a thread of its own, one at a time, since BlueZ
+/// can be slow. For each address the newest name wins over one still
+/// waiting. A name BlueZ took is saved, so later connections know BlueZ
+/// shows it because of us.
+pub struct Aliases {
+    pending: Arc<(Mutex<HashMap<String, String>>, Condvar)>,
+}
+
+impl Aliases {
+    pub fn spawn(set: fn(&str, &str) -> bool) -> Self {
+        let pending: Arc<(Mutex<HashMap<String, String>>, Condvar)> = Default::default();
+        let p = pending.clone();
+        let _ = thread::Builder::new().name("alias".into()).spawn(move || {
+            loop {
+                let (address, name) = {
+                    let (lock, ready) = &*p;
+                    let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while jobs.is_empty() {
+                        jobs = ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let address = jobs.keys().next().cloned().unwrap();
+                    jobs.remove_entry(&address).unwrap()
+                };
+                if set(&address, &name) {
+                    save_alias(&address, &name);
+                } else {
+                    log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
+                }
+            }
+        });
+        Aliases { pending }
+    }
+
+    pub fn queue(&self, address: &str, name: &str) {
+        let (lock, ready) = &*self.pending;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).insert(address.to_string(), name.to_string());
+        ready.notify_one();
+    }
 }
 
 #[cfg(test)]
