@@ -350,8 +350,22 @@ impl Session {
         let mut start = 6;
         if payload.len() <= start || payload[start] < 32 {
             start = 0;
-            // Printable ASCII, or the lead byte of a longer UTF-8 character.
-            while start < payload.len() && !matches!(payload[start], 32..=126 | 0xC2..=0xF4) {
+            // Printable ASCII, or a whole UTF-8 character.
+            let text_at = |i: usize| match payload[i] {
+                32..=126 => true,
+                0xC2..=0xF4 => {
+                    let len = if payload[i] >= 0xF0 {
+                        4
+                    } else if payload[i] >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    payload.get(i..i + len).is_some_and(|c| std::str::from_utf8(c).is_ok())
+                }
+                _ => false,
+            };
+            while start < payload.len() && !text_at(start) {
                 start += 1;
             }
         }
@@ -881,6 +895,12 @@ pub(crate) mod tests {
                 s.handle(&p);
                 assert_eq!(s.snapshot()["name"], "音楽", "{header}");
             }
+            // A stray lead byte in the header isn't text.
+            let mut p = pkt("04000400 1d00 c20000000006");
+            p.extend_from_slice(b"Pods\0M1");
+            s.handle(&p);
+            assert_eq!(s.snapshot()["name"], "Pods");
+            assert_eq!(s.snapshot()["model"], "M1");
         });
     }
 
