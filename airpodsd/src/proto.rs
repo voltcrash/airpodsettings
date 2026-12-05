@@ -594,7 +594,7 @@ pub(crate) mod tests {
         (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
     }
 
-    fn sent(peer: &OwnedFd) -> Vec<String> {
+    pub fn sent(peer: &OwnedFd) -> Vec<String> {
         let mut out = Vec::new();
         let mut buf = [0u8; 64];
         loop {

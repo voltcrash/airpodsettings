@@ -569,7 +569,7 @@ mod tests {
     use super::*;
     use crate::audio::tests::{ADDR, DEV_ID, add_recorder, fixture};
     use crate::l2cap::seqpacket_pair;
-    use crate::proto::tests::{pods, with_state_dir};
+    use crate::proto::tests::{pods, sent, with_state_dir};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -791,6 +791,48 @@ mod tests {
             let last = out.lines().last().unwrap().clone();
             assert_eq!((last["connected"].as_bool(), last.get("audio")), (Some(false), None));
             assert!(d.session.is_none());
+        });
+    }
+
+    #[test]
+    fn quiet_airpods_are_asked_and_silent_ones_reconnected() {
+        with_state_dir(|dir| {
+            let (mut d, out, peer) = daemon(dir, shared(Default::default()));
+            let ago = |t: Duration| Instant::now().checked_sub(t).unwrap();
+            let notifications = "040004000f00ffffffff";
+
+            // A quiet channel gets asked for its state, and answering resets the count.
+            d.step();
+            assert!(sent(&peer).is_empty(), "no probe while packets are recent");
+            d.last_rx = ago(PROBE_IDLE);
+            d.step();
+            assert_eq!(sent(&peer), [notifications]);
+            let ear = b"\x04\x00\x04\x00\x06\x00\x00\x01";
+            unsafe { libc::send(peer.as_raw_fd(), ear.as_ptr() as *const libc::c_void, ear.len(), 0) };
+            d.probe_at = Instant::now(); // the answer came within PROBE_WAIT
+            d.step();
+            assert_eq!(d.probes, 0);
+
+            // A silenced channel: ask, then repeat the handshake, then reconnect.
+            d.last_rx = ago(PROBE_IDLE);
+            d.step();
+            assert_eq!(sent(&peer), [notifications]);
+            d.probe_at = ago(PROBE_WAIT);
+            d.step();
+            assert_eq!(
+                sent(&peer),
+                ["00000400010002000000000000000000", "040004004d00d70000000000000000", notifications]
+            );
+            assert!(d.session.is_some());
+            // A handshake ack alone doesn't count as an answer.
+            let ack = b"\x01\x00\x04\x00\x00\x00";
+            unsafe { libc::send(peer.as_raw_fd(), ack.as_ptr() as *const libc::c_void, ack.len(), 0) };
+            d.step();
+            assert_eq!(d.probes, 2);
+            d.probe_at = ago(PROBE_WAIT);
+            d.step();
+            assert!(d.session.is_none());
+            assert_eq!(out.lines().last().unwrap()["connected"], false);
         });
     }
 
