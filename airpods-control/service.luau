@@ -197,6 +197,7 @@ end)
 --   noctalia msg plugin oltt/airpods-control:service all set conversation_awareness on
 --   noctalia msg plugin oltt/airpods-control:service all audio keep_quality on
 --   noctalia msg plugin oltt/airpods-control:service all audio profile headset
+--   noctalia msg plugin oltt/airpods-control:service all rename Desk Pods
 function onIpc(event, payload)
 	local args = { event }
 	if type(payload) == "string" and payload ~= "" then
@@ -204,7 +205,10 @@ function onIpc(event, payload)
 			table.insert(args, word)
 		end
 	end
-	if event == "cycle" or event == "mode" or event == "set" or event == "reconnect" or event == "audio" then
+	if event == "rename" then
+		-- One argument, so the helper keeps the spacing.
+		run({ "rename", noctalia.string.trim(type(payload) == "string" and payload or "") }, false)
+	elseif event == "cycle" or event == "mode" or event == "set" or event == "reconnect" or event == "audio" then
 		run(args, event == "cycle" or event == "mode")
 	elseif event == "toggle-panel" then
 		noctalia.togglePanel(common.PANEL_ID)
