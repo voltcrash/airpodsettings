@@ -6,8 +6,9 @@ Awareness, Personalized Volume, press-and-hold cycle, volume swipe, sleep
 detection, press speed and more. It also keeps the AirPods in high-quality
 audio while an app uses the mic (see [Audio quality and the mic](#audio-quality-and-the-mic)).
 
-No build step, no root, no BlueZ config changes. Needs only `python3` and a
-running BlueZ; the audio quality card also needs PipeWire with WirePlumber.
+No build step, no root, no BlueZ config changes. Needs a running BlueZ and
+PipeWire (with WirePlumber for the audio quality card). The helper ships
+prebuilt for x86_64 and aarch64 Linux (glibc 2.34 or newer).
 
 ## How it works
 
@@ -17,9 +18,12 @@ AirPods ──L2CAP PSM 0x1001 (AAP)──> bin/airpodsd ──JSON lines──>
                                        └──────── unix socket ($XDG_RUNTIME_DIR/noctalia-airpods) <─────┘  (commands)
 ```
 
-- `airpods-control/bin/airpodsd` (Python stdlib) finds the connected AirPods
+- `airpods-control/bin/airpodsd` runs the prebuilt helper for your CPU
+  (`airpodsd-x86_64` or `airpodsd-aarch64`). It finds the connected AirPods
   via BlueZ, opens Apple's accessory protocol channel, decodes battery, ear
-  detection, metadata and control settings, and sends setting changes.
+  detection, metadata and control settings, and sends setting changes. It
+  also watches PipeWire for the audio card. It's written in Rust and uses
+  about 1.5 MB of memory of its own; the source is in [`airpodsd/`](airpodsd/).
 - The plugin service starts it with `runStream`, restarts it if it goes quiet,
   and relays commands. The helper exits with the shell.
 - The panel only shows settings that the connected model actually reports.
@@ -85,7 +89,7 @@ While any app records, the bar shows a red mic next to the AirPods icon, and
 the card names the app and mic, e.g. "Helium is using MacBook Air J313
 Microphone". With high quality kept on, the music doesn't change when an app
 starts recording, so this is how you can tell the mic is live. It updates
-within about 3 seconds.
+as soon as an app starts or stops recording.
 
 - **Keep high quality with the mic on** turns off WirePlumber's
   `bluetooth.autoswitch-to-headset-profile` (saved with
@@ -123,3 +127,16 @@ another mic, and the AirPods mic at voice quality.
 - Hearing-aid and Loud Sound Reduction features need BlueZ vendor-ID spoofing
   (`DeviceID = bluetooth:004C:0000:0000`), so they are not exposed.
 - Tested with AirPods Pro 3 (A3063) on Fedora Asahi, Noctalia 5.6.0.
+
+## Developing the helper
+
+The helper's source is in [`airpodsd/`](airpodsd/README.md). CI builds both
+binaries on every push. After changing the source, push, wait for the
+`helper` workflow, then commit the new binaries:
+
+```sh
+airpodsd/update-binaries.sh
+git add airpods-control/bin && git commit -m "Update the prebuilt helpers"
+```
+
+CI fails while the committed binaries were built from older source.

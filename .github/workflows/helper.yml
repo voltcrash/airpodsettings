@@ -104,9 +104,33 @@ jobs:
           echo "glibc symbols needed:"
           objdump -T "airpodsd-${{ matrix.arch }}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
           ldd "airpodsd-${{ matrix.arch }}"
+          ./source-hash.sh > source-sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: airpodsd-${{ matrix.arch }}
-          path: airpodsd/airpodsd-${{ matrix.arch }}
+          path: |
+            airpodsd/airpodsd-${{ matrix.arch }}
+            airpodsd/source-sha256
           if-no-files-found: error
+
+      - name: Committed binaries
+        # The plugin ships airpods-control/bin/airpodsd-<arch>. Fail when they
+        # were built from other source, and check this CPU's one runs here
+        # (22.04: the oldest glibc and PipeWire we build for). Runs after the
+        # upload, so update-binaries.sh can fetch new binaries from a run
+        # that fails here.
+        run: |
+          want=$(./source-hash.sh)
+          got=$(cat ../airpods-control/bin/airpodsd.source-sha256)
+          if [ "$want" != "$got" ]; then
+            echo "::error::airpods-control/bin holds helpers built from other source; push, then run airpodsd/update-binaries.sh"
+            exit 1
+          fi
+          ../airpods-control/bin/airpodsd help | head -1
+          export XDG_RUNTIME_DIR="$(mktemp -d)" XDG_STATE_HOME="$(mktemp -d)"
+          # timeout exits 124 when the daemon was still running after 3 s.
+          rc=0; timeout 3 ../airpods-control/bin/airpodsd daemon > lines.jsonl || rc=$?
+          cat lines.jsonl
+          if [ "$rc" -ne 124 ]; then echo "::error::the daemon exited early (status $rc)"; exit 1; fi
+          grep -q '"type":"state"' lines.jsonl

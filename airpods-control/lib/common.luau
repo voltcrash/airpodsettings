@@ -140,7 +140,7 @@ function M.statusText(state)
 		return noctalia.tr("status.starting")
 	end
 	if state.helper == "missing" then
-		return noctalia.tr("status.no_python")
+		return noctalia.tr("status.no_helper")
 	end
 	local s = state.status or "starting"
 	if s == "connected" then
