@@ -35,6 +35,10 @@ pub const OP_CONTROL: u8 = 0x09;
 pub const OP_METADATA: u8 = 0x1D;
 pub const OP_CONVERSATION: u8 = 0x4B;
 pub const OP_KEYS: u8 = 0x31;
+pub const OP_RENAME: u8 = 0x1A;
+
+/// The longest name the AirPods take, in bytes of UTF-8.
+pub const NAME_MAX: usize = 32;
 
 /// Listening modes by their wire value.
 const MODES: [(u8, &str); 4] = [(1, "off"), (2, "anc"), (3, "transparency"), (4, "adaptive")];
@@ -364,6 +368,32 @@ impl Session {
         pkt.extend_from_slice(&payload);
         sock.send(&pkt)?;
         Ok(())
+    }
+
+    /// Rename the AirPods. They keep the name and report it on later
+    /// connections; Apple devices show it too.
+    pub fn rename(&mut self, name: &str) -> Result<String, Error> {
+        let name = py_strip(name);
+        if name.is_empty() {
+            return usage("the name can't be empty");
+        }
+        if name.len() > NAME_MAX {
+            return usage(format!("the name can be at most {NAME_MAX} bytes"));
+        }
+        if name.chars().any(char::is_control) {
+            return usage("the name can't contain control characters");
+        }
+        let Some(sock) = &self.sock else { return usage("AirPods are not connected") };
+        let mut pkt = Vec::with_capacity(9 + name.len());
+        pkt.extend_from_slice(HDR);
+        pkt.extend_from_slice(&[OP_RENAME, 0x00, 0x01, name.len() as u8, 0x00]);
+        pkt.extend_from_slice(name.as_bytes());
+        sock.send(&pkt)?;
+        match self.meta.iter_mut().find(|(k, _)| *k == "name") {
+            Some((_, v)) => *v = name.to_string(),
+            None => self.meta.insert(0, ("name", name.to_string())),
+        }
+        Ok(name.to_string())
     }
 
     fn allow_off_first(&mut self) -> Result<(), Error> {
@@ -808,6 +838,28 @@ pub(crate) mod tests {
             assert_eq!(s.snapshot()["name"], "Pods");
             assert_eq!(s.snapshot()["model"], "M1");
             assert_eq!(s.snapshot()["firmware"], "");
+        });
+    }
+
+    #[test]
+    fn renames_the_airpods() {
+        with_state_dir(|_| {
+            let (mut s, peer) = connected();
+            assert_eq!(s.rename("  Desk Pods ").unwrap(), "Desk Pods");
+            assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
+            assert_eq!(s.snapshot()["name"], "Desk Pods");
+            // Counted in bytes: the curly apostrophe takes three.
+            assert_eq!(s.rename("Lakshmi\u{2019}s AirPods Pro").unwrap(), "Lakshmi\u{2019}s AirPods Pro");
+            assert_eq!(&sent(&peer)[0][..18], "040004001a00011700");
+            assert_eq!(s.snapshot()["name"], "Lakshmi\u{2019}s AirPods Pro");
+            assert!(s.rename(&"x".repeat(NAME_MAX)).is_ok());
+            sent(&peer);
+            for bad in ["", "   ", &"x".repeat(NAME_MAX + 1), "a\nb"] {
+                assert!(matches!(s.rename(bad), Err(Error::Usage(_))), "{bad:?}");
+            }
+            assert!(sent(&peer).is_empty(), "nothing sent for a bad name");
+            s.sock = None;
+            assert!(matches!(s.rename("Pods"), Err(Error::Usage(_))));
         });
     }
 
