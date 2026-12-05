@@ -186,18 +186,24 @@ fn poke(wake: &OwnedFd) {
     let _ = unsafe { libc::write(wake.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
 }
 
-/// The adapter the AirPods are connected through.
+/// The adapter the AirPods are connected through. Pairs known to several
+/// adapters use the one they're connected on.
 fn adapter_for(conn: &Connection, address: &str) -> Result<Path<'static>, dbus::Error> {
     let root = Proxy::new(BLUEZ, "/", TIMEOUT, conn);
+    let mut known = None;
     for (path, ifaces) in root.get_managed_objects()? {
         let Some(dev) = ifaces.get("org.bluez.Device1") else { continue };
-        if dev.get("Address").and_then(|a| a.0.as_str()).is_some_and(|a| a.eq_ignore_ascii_case(address)) {
-            if let Some((adapter, _)) = path.rsplit_once("/dev_") {
-                return Ok(Path::from(adapter.to_string()));
-            }
+        if !dev.get("Address").and_then(|a| a.0.as_str()).is_some_and(|a| a.eq_ignore_ascii_case(address)) {
+            continue;
         }
+        let Some((adapter, _)) = path.rsplit_once("/dev_") else { continue };
+        let adapter = Path::from(adapter.to_string());
+        if dev.get("Connected").and_then(|c| c.0.as_u64()) == Some(1) {
+            return Ok(adapter);
+        }
+        known.get_or_insert(adapter);
     }
-    Err(dbus::Error::new_failed("the AirPods are not known to BlueZ"))
+    known.ok_or_else(|| dbus::Error::new_failed("the AirPods are not known to BlueZ"))
 }
 
 fn start_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Error> {
@@ -212,9 +218,20 @@ fn start_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Er
     }
 }
 
-fn stop_scan(conn: &Connection, adapter: &Path<'static>) {
+fn stop_scan(conn: &Connection, adapter: &Path<'static>) -> Result<(), dbus::Error> {
     let proxy = Proxy::new(BLUEZ, adapter.clone(), TIMEOUT, conn);
-    let _ = proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "StopDiscovery", ());
+    proxy.method_call::<(), _, _, _>("org.bluez.Adapter1", "StopDiscovery", ())
+}
+
+/// Whether a call got no answer in time, so it may still have happened.
+fn timed_out(e: &dbus::Error) -> bool {
+    matches!(e.name(), Some("org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout"))
+}
+
+/// Stop discovery on the adapters in `started`, except `keep`. One whose
+/// stop got no answer stays listed, to be stopped again.
+fn stop_others(conn: &Connection, started: &mut Vec<Path<'static>>, keep: Option<&Path<'static>>) {
+    started.retain(|a| Some(a) == keep || stop_scan(conn, a).is_err_and(|e| timed_out(&e)));
 }
 
 fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
@@ -239,30 +256,44 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
         true
     })?;
 
-    // The adapter we're scanning on, and when to ask BlueZ again.
-    let mut scanning: Option<Path<'static>> = None;
+    // Adapters we asked to scan: a start that timed out may still have
+    // worked, so it counts too. And when to ask BlueZ again.
+    let mut started: Vec<Path<'static>> = Vec::new();
+    let mut announced = false;
     let mut next_start = Instant::now();
     loop {
         let want = lock(scan).want.as_ref().map(|(_, address)| address.clone());
-        match (want, &scanning) {
-            (Some(address), _) if Instant::now() >= next_start => {
-                match adapter_for(&conn, &address).and_then(|a| start_scan(&conn, &a).map(|_| a)) {
+        match want {
+            Some(address) if Instant::now() >= next_start => {
+                next_start = Instant::now() + RETRY;
+                match adapter_for(&conn, &address) {
                     Ok(adapter) => {
-                        if scanning.is_none() {
-                            log!("scanning for the AirPods' broadcasts");
+                        stop_others(&conn, &mut started, Some(&adapter));
+                        if !started.contains(&adapter) {
+                            started.push(adapter.clone());
                         }
-                        scanning = Some(adapter);
-                        next_start = Instant::now() + RESCAN;
+                        match start_scan(&conn, &adapter) {
+                            Ok(()) => {
+                                if !announced {
+                                    log!("scanning for the AirPods' broadcasts");
+                                    announced = true;
+                                }
+                                next_start = Instant::now() + RESCAN;
+                            }
+                            Err(e) => log!(
+                                "could not scan for the AirPods' broadcasts: {}",
+                                e.message().unwrap_or("unknown error")
+                            ),
+                        }
                     }
                     Err(e) => {
-                        log!("could not scan for the AirPods' broadcasts: {}", e.message().unwrap_or("unknown error"));
-                        next_start = Instant::now() + RETRY;
+                        log!("could not scan for the AirPods' broadcasts: {}", e.message().unwrap_or("unknown error"))
                     }
                 }
             }
-            (None, Some(adapter)) => {
-                stop_scan(&conn, adapter);
-                scanning = None;
+            None if !started.is_empty() => {
+                stop_others(&conn, &mut started, None);
+                announced = false;
                 next_start = Instant::now();
             }
             _ => {}
