@@ -61,6 +61,9 @@ local function render()
 			if p.charging then
 				text ..= " ⚡"
 			end
+			if p.last_known == true then
+				text ..= " · " .. noctalia.tr("battery.last_known")
+			end
 			table.insert(rows, { key = noctalia.tr(key), value = text })
 		end
 	end

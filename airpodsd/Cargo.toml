@@ -8,6 +8,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
+aes = "0.8"
+dbus = { version = "0.9", default-features = false }
 libc = "0.2"
 pipewire = "0.10"
 serde_json = { version = "1", features = ["preserve_order"] }

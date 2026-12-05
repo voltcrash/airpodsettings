@@ -83,9 +83,13 @@ end
 
 local function batteryTile(labelKey, glyph, p, where)
 	local level = p and p.level or nil
+	-- The case's level from the AirPods' broadcasts, when they've stopped.
+	local stale = p ~= nil and p.last_known == true
 	local status = ""
 	if p and p.charging then
 		status = noctalia.tr("battery.charging")
+	elseif stale then
+		status = noctalia.tr("battery.last_known")
 	elseif where == "in" then
 		status = noctalia.tr("battery.in_ear")
 	elseif where == "case" then
@@ -103,7 +107,7 @@ local function batteryTile(labelKey, glyph, p, where)
 			text = level ~= nil and (tostring(level) .. "%") or "--",
 			fontSize = 17,
 			fontWeight = "bold",
-			color = low and "error" or "on_surface",
+			color = stale and "on_surface_variant" or (low and "error" or "on_surface"),
 		}),
 		ui.progress({
 			progress = level ~= nil and level / 100 or 0,

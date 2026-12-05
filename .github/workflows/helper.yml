@@ -39,11 +39,11 @@ jobs:
           git checkout -q FETCH_HEAD
           git log -1 --format='%H %s'
 
-      - name: Install PipeWire and libclang
+      - name: Install PipeWire, libdbus and libclang
         working-directory: .
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libclang-dev clang pkg-config pipewire
+          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libdbus-1-dev libclang-dev clang pkg-config pipewire
 
       - name: Use PipeWire 1.0 headers over 22.04's library
         # 22.04's PipeWire 0.3.48 headers are too old for the Rust bindings.

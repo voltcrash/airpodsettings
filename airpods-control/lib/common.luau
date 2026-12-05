@@ -68,7 +68,8 @@ end
 local function pod(state, name)
 	local b = state.battery or {}
 	local p = b[name]
-	if type(p) == "table" and p.available == true and type(p.level) == "number" then
+	-- last_known: the case's level from broadcasts that have since stopped.
+	if type(p) == "table" and (p.available == true or p.last_known == true) and type(p.level) == "number" then
 		return p
 	end
 	return nil
