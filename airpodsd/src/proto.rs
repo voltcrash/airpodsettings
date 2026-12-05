@@ -82,6 +82,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "in_case_tone", id: 0x31, kind: Kind::Bool },
     Setting { name: "mic_mode", id: 0x01, kind: Kind::Enum(&["automatic", "right", "left"]) },
     Setting { name: "charge_limit", id: 0x3B, kind: Kind::Bool },
+    Setting { name: "heart_rate", id: 0x30, kind: Kind::Bool },
 ];
 
 /// Settings the device accepts but does not always report back on connect.
@@ -1020,6 +1021,20 @@ pub(crate) mod tests {
             s.set("charge_limit", "off").unwrap();
             assert_eq!(sent(&peer), ["0400040009003b".to_owned() + "02000000"]);
             assert_eq!(s.settings()["charge_limit"], false);
+        });
+    }
+
+    #[test]
+    fn heart_rate_sensing() {
+        with_state_dir(|_| {
+            let (mut s, peer) = connected();
+            // As AirPods Pro 3 report it on connect.
+            assert!(s.handle(&pkt("04000400 0900 30 01000000")));
+            assert_eq!(s.settings()["heart_rate"], true);
+            assert!(s.snapshot()["supported"].as_array().unwrap().contains(&json!("heart_rate")));
+            s.set("heart_rate", "off").unwrap();
+            assert_eq!(sent(&peer), ["04000400090030".to_owned() + "02000000"]);
+            assert_eq!(s.settings()["heart_rate"], false);
         });
     }
 
