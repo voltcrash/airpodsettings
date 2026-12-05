@@ -35,6 +35,8 @@ const SCHEMA: u32 = 1;
 pub const CASE_FRESH: Duration = Duration::from_secs(30);
 
 pub type Finder = fn(Option<&str>) -> (Option<Device>, bool);
+/// Sets the name BlueZ shows for an address.
+pub type Aliaser = fn(&str, &str) -> bool;
 
 fn reply_error(msg: impl Into<String>) -> Value {
     json!({"ok": false, "error": msg.into()})
@@ -111,6 +113,7 @@ pub struct Daemon {
     signals: Option<OwnedFd>,
     pub wpctl: String,
     pub find: Finder,
+    pub alias: Aliaser,
     pub out: Box<dyn Write + Send>,
     /// Shared with the broadcast scanner (ble.rs).
     pub scan: ble::Shared,
@@ -154,6 +157,7 @@ impl Daemon {
             signals,
             wpctl: "wpctl".into(),
             find: bluez::find_airpods,
+            alias: bluez::set_alias,
             out: Box::new(io::stdout()),
             scan: Default::default(),
             case_seen: None,
@@ -438,6 +442,7 @@ impl Daemon {
             "mode" => self.mode(args),
             "cycle" => self.session.as_mut().unwrap().cycle().map(|m| json!({"ok": true, "changed": true, "mode": m})),
             "set" => self.set(args),
+            "rename" => self.rename(args),
             "settings" => Ok(json!({"ok": true, "settings": self.session.as_ref().unwrap().settings()})),
             _ => return reply_error(format!("unknown command '{cmd}'")),
         };
@@ -466,6 +471,19 @@ impl Daemon {
         }
         self.session.as_mut().unwrap().set(&args[0], &args[1..].join(" "))?;
         Ok(json!({"ok": true, "changed": true}))
+    }
+
+    fn rename(&mut self, args: &[String]) -> Result<Value, Error> {
+        if args.is_empty() {
+            return Err(Error::Usage("usage: rename <name>".into()));
+        }
+        let session = self.session.as_mut().unwrap();
+        let name = session.rename(&args.join(" "))?;
+        session.dev.name = name.clone();
+        if !(self.alias)(&session.dev.address, &name) {
+            log!("renamed the AirPods, but BlueZ still shows the old name until they reconnect");
+        }
+        Ok(json!({"ok": true, "changed": true, "name": name}))
     }
 
     fn switch_profile(&self, kind: &str) -> Result<(), Error> {
@@ -699,12 +717,21 @@ mod tests {
         d.out = Box::new(out.clone());
         d.wpctl = fake_wpctl(dir);
         d.find = no_device;
+        d.alias = fake_alias;
         let mut s = Session::new(pods());
         let (a, b) = seqpacket_pair();
         s.sock = Some(a);
         d.session = Some(s);
         d.status = "connected".into();
         (d, out, b)
+    }
+
+    /// Names given to BlueZ by fake_alias, as (address, name).
+    static ALIASES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    fn fake_alias(address: &str, name: &str) -> bool {
+        ALIASES.lock().unwrap().push((address.into(), name.into()));
+        true
     }
 
     fn shared(g: crate::audio::Graph) -> Shared {
@@ -818,6 +845,24 @@ mod tests {
             assert_eq!(d.command("mode", &args(&["anc"]))["error"], "No AirPods connected");
             assert_eq!(d.state()["connected"], false);
             assert!(d.state().get("audio").is_none());
+        });
+    }
+
+    #[test]
+    fn rename_names_the_airpods_and_bluez() {
+        with_state_dir(|dir| {
+            let (mut d, _out, peer) = daemon(dir, shared(Default::default()));
+            ALIASES.lock().unwrap().clear();
+            assert_eq!(
+                d.command("rename", &args(&["Desk", "Pods"])),
+                json!({"ok": true, "changed": true, "name": "Desk Pods"})
+            );
+            assert_eq!(sent(&peer), ["040004001a000109004465736b20506f6473"]);
+            assert_eq!(*ALIASES.lock().unwrap(), [("74:77:86:2D:57:28".to_string(), "Desk Pods".to_string())]);
+            assert_eq!(d.state()["name"], "Desk Pods");
+            assert_eq!(d.command("rename", &[])["error"], "usage: rename <name>");
+            assert_eq!(d.command("rename", &args(&[&"x".repeat(33)]))["error"], "the name can be at most 32 bytes");
+            assert_eq!(ALIASES.lock().unwrap().len(), 1, "no alias for a refused name");
         });
     }
 
