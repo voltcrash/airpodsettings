@@ -243,10 +243,16 @@ impl Daemon {
     /// spell, repeat the handshake if they don't answer, and reconnect if
     /// that doesn't help either.
     fn check_alive(&mut self, now: Instant) {
-        let Some(s) = &self.session else { return };
+        if self.session.is_none() || now < self.probe_due() {
+            return;
+        }
+        // Read anything already waiting first: a slow client command can
+        // hold the loop past the deadline while the answer sits unread.
+        self.on_aap();
         if now < self.probe_due() {
             return;
         }
+        let Some(s) = &self.session else { return };
         let sent = match self.probes {
             0 => s.ask_state(),
             1 => {
