@@ -99,18 +99,20 @@ struct Pending {
     again: bool,
 }
 
+// Listeners come before their proxy in every entry: fields drop in order,
+// and a listener must unhook itself while the proxy's hook list still exists.
 struct DeviceEntry {
-    proxy: Device,
     _listener: DeviceListener,
+    proxy: Device,
     /// Last seen flags per param id; a flip of the SERIAL bit means "changed".
     flags: HashMap<u32, u32>,
 }
 
 #[derive(Default)]
 struct Local {
-    nodes: HashMap<u32, (Node, NodeListener)>,
+    nodes: HashMap<u32, (NodeListener, Node)>,
     devices: HashMap<u32, DeviceEntry>,
-    metadata: HashMap<u32, (Metadata, MetadataListener)>,
+    metadata: HashMap<u32, (MetadataListener, Metadata)>,
     pending: Vec<Pending>,
     initial_sync: Option<i32>,
 }
@@ -282,7 +284,7 @@ impl Ctx {
                         }
                     })
                     .register();
-                self.local.borrow_mut().nodes.insert(id, (proxy, listener));
+                self.local.borrow_mut().nodes.insert(id, (listener, proxy));
             }
             ObjectType::Device if prop("device.api") == Some("bluez5") => {
                 let Ok(proxy) = registry.bind::<Device, _>(obj) else { return };
@@ -303,7 +305,7 @@ impl Ctx {
                 self.local
                     .borrow_mut()
                     .devices
-                    .insert(id, DeviceEntry { proxy, _listener: listener, flags: HashMap::new() });
+                    .insert(id, DeviceEntry { _listener: listener, proxy, flags: HashMap::new() });
             }
             ObjectType::Link => {
                 let node = |k| prop(k).and_then(|v| v.parse::<u32>().ok());
@@ -326,7 +328,7 @@ impl Ctx {
                         0
                     })
                     .register();
-                self.local.borrow_mut().metadata.insert(id, (proxy, listener));
+                self.local.borrow_mut().metadata.insert(id, (listener, proxy));
             }
             _ => {}
         }
