@@ -151,6 +151,25 @@ fn level_changed(p: &Published) -> Message {
     .append3(PROVIDER, changed, Vec::<String>::new())
 }
 
+/// InterfacesAdded for our object: BlueZ picks it up even if it read our
+/// objects before they were there (a registration that timed out).
+fn object_added(p: &Published) -> Message {
+    let interfaces: HashMap<String, PropMap> = HashMap::from([(PROVIDER.to_string(), p.props())]);
+    Message::signal(
+        &Path::from(ROOT),
+        &Interface::from("org.freedesktop.DBus.ObjectManager"),
+        &Member::from("InterfacesAdded"),
+    )
+    .append2(p.object(), interfaces)
+}
+
+/// Where the AirPods are in BlueZ now: (device, adapter).
+fn locate(conn: &Connection, address: &str) -> Result<(Path<'static>, Path<'static>), dbus::Error> {
+    let device = ble::device_path(conn, address)?;
+    let adapter = ble::adapter_of(&device).ok_or_else(|| dbus::Error::new_failed("not a BlueZ device"))?;
+    Ok((device, adapter))
+}
+
 fn run(want: &Shared) -> Result<(), dbus::Error> {
     let conn = Connection::new_system()?;
     let current: Arc<Mutex<Option<Published>>> = Default::default();
@@ -164,58 +183,72 @@ fn run(want: &Shared) -> Result<(), dbus::Error> {
         }),
     );
 
-    let mut next_register = Instant::now();
+    // Whether BlueZ took our provider (on the current object's adapter), the
+    // AirPods last registered for, and when to register again.
+    let mut registered = false;
+    let mut tried_for: Option<String> = None;
+    let mut next_try = Instant::now();
     let mut last_error = String::new();
+    let unregister = |p: &Published, registered: &mut bool| {
+        if std::mem::take(registered) {
+            let _ = manager(&conn, &p.adapter, "UnregisterBatteryProvider");
+        }
+    };
     loop {
         let wanted = lock(want).clone();
         let published = lock(&current).clone();
-        match (wanted, published) {
-            (Some((address, level)), Some(p)) if p.address == address => {
-                if p.level != level {
+        match wanted {
+            None => {
+                if let Some(p) = published {
+                    unregister(&p, &mut registered);
+                    *lock(&current) = None;
+                }
+                tried_for = None;
+            }
+            Some((address, level)) => {
+                // A new level goes out at once.
+                if let Some(p) = published.as_ref().filter(|p| p.address == address && p.level != level) {
                     let p = Published { level, ..p.clone() };
                     *lock(&current) = Some(p.clone());
                     let _ = conn.send(level_changed(&p));
                 }
-                if Instant::now() >= next_register {
-                    let _ = manager(&conn, &p.adapter, "RegisterBatteryProvider");
-                    next_register = Instant::now() + REFRESH;
-                }
-            }
-            (Some((address, level)), published) if Instant::now() >= next_register => {
-                if let Some(p) = published {
-                    let _ = manager(&conn, &p.adapter, "UnregisterBatteryProvider");
-                }
-                // Our objects first: BlueZ reads them as soon as we register.
-                let r = ble::device_path(&conn, &address).and_then(|device| {
-                    let adapter =
-                        ble::adapter_of(&device).ok_or_else(|| dbus::Error::new_failed("not a BlueZ device"))?;
-                    let p = Published { adapter, device, address, level };
-                    *lock(&current) = Some(p.clone());
-                    manager(&conn, &p.adapter, "RegisterBatteryProvider")
-                });
-                match r {
-                    Ok(()) => {
-                        log!("showing the AirPods' battery to the system");
-                        last_error.clear();
-                        next_register = Instant::now() + REFRESH;
-                    }
-                    Err(e) => {
-                        *lock(&current) = None;
-                        let text = e.message().unwrap_or("unknown error").to_string();
-                        if text != last_error {
-                            log!("could not show the AirPods' battery to the system: {text}");
-                            last_error = text;
+                // Other AirPods register at once; the same ones on a refresh,
+                // or a retry after a failure.
+                if tried_for.as_deref() != Some(address.as_str()) || Instant::now() >= next_try {
+                    tried_for = Some(address.clone());
+                    next_try = Instant::now() + RETRY;
+                    let result = locate(&conn, &address).and_then(|(device, adapter)| {
+                        // Gone elsewhere (other AirPods, another adapter): leave the old one.
+                        if let Some(old) = published.as_ref().filter(|p| p.address != address || p.device != device) {
+                            unregister(old, &mut registered);
                         }
-                        next_register = Instant::now() + RETRY;
+                        // Our objects first: BlueZ reads them as soon as we register.
+                        let p = Published { adapter, device, address: address.clone(), level };
+                        *lock(&current) = Some(p.clone());
+                        manager(&conn, &p.adapter, "RegisterBatteryProvider")?;
+                        let _ = conn.send(object_added(&p));
+                        Ok(())
+                    });
+                    match result {
+                        Ok(()) => {
+                            if !registered {
+                                log!("showing the AirPods' battery to the system");
+                            }
+                            registered = true;
+                            last_error.clear();
+                            next_try = Instant::now() + REFRESH;
+                        }
+                        Err(e) => {
+                            registered = false;
+                            let text = e.message().unwrap_or("unknown error").to_string();
+                            if text != last_error {
+                                log!("could not show the AirPods' battery to the system: {text}");
+                                last_error = text;
+                            }
+                        }
                     }
                 }
             }
-            (None, Some(p)) => {
-                let _ = manager(&conn, &p.adapter, "UnregisterBatteryProvider");
-                *lock(&current) = None;
-                next_register = Instant::now();
-            }
-            _ => {}
         }
         conn.process(Duration::from_millis(500))?;
     }
@@ -297,6 +330,16 @@ mod tests {
         assert!(read("/org/noctalia").contains("<node name=\"airpods\"/>"));
         assert!(read(ROOT).contains("<node name=\"dev_74_77_86_2D_57_28\"/>"));
         assert!(read(&p.object()).contains(PROVIDER));
+    }
+
+    #[test]
+    fn registering_announces_the_object() {
+        let sig = object_added(&pods(55));
+        assert_eq!(sig.path().unwrap().to_string(), ROOT);
+        assert_eq!(sig.member().unwrap().to_string(), "InterfacesAdded");
+        let (object, interfaces): (Path<'static>, HashMap<String, PropMap>) = sig.read2().unwrap();
+        assert_eq!(object, pods(55).object());
+        assert_eq!(interfaces[PROVIDER]["Percentage"].0.as_u64(), Some(55));
     }
 
     #[test]
