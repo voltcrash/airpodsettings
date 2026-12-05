@@ -124,7 +124,10 @@ local function onLine(line)
 		return
 	end
 	lastLineMs = noctalia.nowMs()
-	event.helper = "ok"
+	-- The bin/airpodsd wrapper reports "missing" when there's no helper for this CPU.
+	if event.helper ~= "missing" then
+		event.helper = "ok"
+	end
 	handleEar(event)
 	handleBattery(event)
 	state = event
@@ -138,12 +141,7 @@ end
 local runningAddress = configuredAddress()
 
 local function startHelper()
-	if not noctalia.commandExists("python3") then
-		state = { status = "error", connected = false, helper = "missing" }
-		publish()
-		return
-	end
-	local cmd = "exec python3 -B -u " .. shellQuote(helper) .. " daemon"
+	local cmd = "exec " .. shellQuote(helper) .. " daemon"
 	runningAddress = configuredAddress()
 	if runningAddress ~= "" then
 		cmd ..= " --address " .. shellQuote(runningAddress)
@@ -164,7 +162,7 @@ end
 
 -- args: the airpodsd client argv, e.g. { "set", "conversation_awareness", "on" }.
 local function run(args, osd)
-	local argv = { "python3", "-B", helper }
+	local argv = { helper }
 	for _, a in ipairs(args) do
 		table.insert(argv, tostring(a))
 	end
