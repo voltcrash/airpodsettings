@@ -312,6 +312,9 @@ local function audioSection()
 	if common.supports(state, "in_case_tone") then
 		table.insert(rows, toggleRow("in_case_tone", "settings_ui.in_case_tone", "settings_ui.in_case_tone_caption"))
 	end
+	if common.supports(state, "heart_rate") then
+		table.insert(rows, toggleRow("heart_rate", "settings_ui.heart_rate", "settings_ui.heart_rate_caption"))
+	end
 	if #rows == 0 then
 		return nil
 	end
