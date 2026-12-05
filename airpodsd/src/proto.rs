@@ -85,9 +85,13 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 /// Settings the device accepts but does not always report back on connect.
-/// They are offered anyway, with the last value we set (or Apple's default)
-/// marked as assumed.
-pub const ALWAYS_OFFERED: [&str; 2] = ["listening_cycle", "allow_off"];
+/// They are offered anyway, on the AirPods that have them (Session::offers),
+/// with the last value we set (or Apple's default) marked as assumed.
+pub const ALWAYS_OFFERED: [&str; 5] = ["listening_cycle", "allow_off", "ear_detection", "mic_mode", "in_case_tone"];
+
+/// AirPods whose charging case has a speaker (for its sounds). The standard
+/// AirPods 4 case has none.
+const CASE_SPEAKER: [u16; 4] = [0x2014, 0x2024, 0x2027, 0x201B];
 
 /// Modalias product ids -> marketing names and traits.
 pub const PRODUCTS: &[(u16, &str, &str)] = &[
@@ -317,10 +321,12 @@ impl Session {
             )),
         };
         let Some(value) = value else { return false };
-        self.reported.insert(s.name.to_string());
+        // A first report changes the snapshot even when it matches the value
+        // set here: the setting is now supported and no longer assumed.
+        let first = self.reported.insert(s.name.to_string());
         let changed = self.settings.get(s.name) != Some(&value);
         self.settings.insert(s.name.to_string(), value);
-        changed
+        first || changed
     }
 
     fn battery(&mut self, body: &[u8]) -> bool {
@@ -561,36 +567,54 @@ impl Session {
         self.snapshot_parts().0
     }
 
+    /// Whether these AirPods have an always-offered setting, as Apple's
+    /// settings show it. Nothing is offered until they report their settings.
+    fn offers(&self, name: &str) -> bool {
+        if self.reported.is_empty() {
+            return false;
+        }
+        let family = product(self.dev.product).map_or("buds", |p| p.1);
+        match name {
+            "listening_cycle" | "allow_off" => self.reported.contains("listening_mode"),
+            "ear_detection" => true,
+            "mic_mode" => family != "max",
+            "in_case_tone" => CASE_SPEAKER.contains(&self.dev.product),
+            _ => false,
+        }
+    }
+
+    /// Apple's default for an always-offered setting.
+    fn default_value(&self, name: &str) -> Value {
+        match name {
+            "allow_off" => Value::Bool(false),
+            "ear_detection" | "in_case_tone" => Value::Bool(true),
+            "mic_mode" => Value::from("automatic"),
+            _ => Value::from(
+                ["transparency", "adaptive", "anc"]
+                    .iter()
+                    .filter(|m| **m != "adaptive" || self.reported.contains("adaptive_strength"))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
     fn snapshot_parts(&self) -> (Map<String, Value>, Vec<String>, Vec<String>) {
         let mut supported: Vec<String> = self.reported.iter().cloned().collect();
         let mut settings = self.settings.clone();
         let mut assumed = Vec::new();
-        if self.reported.contains("listening_mode") {
-            for name in ALWAYS_OFFERED {
-                if self.reported.contains(name) {
-                    continue;
-                }
-                if !supported.iter().any(|s| s == name) {
-                    supported.push(name.to_string());
-                }
-                if !settings.contains_key(name) {
-                    let value = if let Some(v) = self.remembered.get(name) {
-                        v.clone()
-                    } else if name == "allow_off" {
-                        Value::Bool(false)
-                    } else {
-                        Value::from(
-                            ["transparency", "adaptive", "anc"]
-                                .iter()
-                                .filter(|m| **m != "adaptive" || self.reported.contains("adaptive_strength"))
-                                .copied()
-                                .collect::<Vec<_>>(),
-                        )
-                    };
-                    settings.insert(name.to_string(), value);
-                    assumed.push(name.to_string());
-                }
+        for name in ALWAYS_OFFERED {
+            if self.reported.contains(name) || !self.offers(name) {
+                continue;
             }
+            supported.push(name.to_string());
+            // Assumed until the AirPods report it, even after we set it here:
+            // they may not have applied the write.
+            if !settings.contains_key(name) {
+                let value = self.remembered.get(name).cloned().unwrap_or_else(|| self.default_value(name));
+                settings.insert(name.to_string(), value);
+            }
+            assumed.push(name.to_string());
         }
         supported.sort();
         assumed.sort();
@@ -992,7 +1016,7 @@ pub(crate) mod tests {
             // As AirPods Pro 3 report it on connect.
             assert!(s.handle(&pkt("04000400 0900 3b 01000000")));
             assert_eq!(s.settings()["charge_limit"], true);
-            assert_eq!(s.snapshot()["supported"], json!(["charge_limit"]));
+            assert!(s.snapshot()["supported"].as_array().unwrap().contains(&json!("charge_limit")));
             s.set("charge_limit", "off").unwrap();
             assert_eq!(sent(&peer), ["0400040009003b".to_owned() + "02000000"]);
             assert_eq!(s.settings()["charge_limit"], false);
@@ -1071,22 +1095,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unreported_settings_follow_the_product_and_remember_our_value() {
+        with_state_dir(|_| {
+            let max = Device { product: 0x200A, ..pods() };
+            let mut s = Session::new(max);
+            s.handle(&pkt("04000400 0900 0d 02000000"));
+            // AirPods Max: no microphone choice, no case speaker.
+            assert_eq!(
+                s.snapshot()["supported"],
+                json!(["allow_off", "ear_detection", "listening_cycle", "listening_mode"])
+            );
+            let buds = Device { product: 0x2019, ..pods() };
+            let mut s = Session::new(buds);
+            s.handle(&pkt("04000400 0900 0d 02000000"));
+            assert_eq!(
+                s.snapshot()["supported"],
+                json!(["allow_off", "ear_detection", "listening_cycle", "listening_mode", "mic_mode"])
+            );
+            // A value we set survives into the next session, still assumed.
+            let (mut s, _peer) = connected();
+            s.handle(&pkt("04000400 0900 0d 02000000"));
+            s.set("ear_detection", "off").unwrap();
+            s.set("mic_mode", "left").unwrap();
+            // Set here but not echoed back: still assumed.
+            let snap = s.snapshot();
+            assert_eq!(snap["settings"]["mic_mode"], "left");
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
+            // Echoed back: confirmed, which is a change to publish.
+            assert!(s.handle(&pkt("04000400 0900 01 02000000")));
+            assert!(!s.handle(&pkt("04000400 0900 01 02000000")));
+            assert_eq!(
+                s.snapshot()["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle"])
+            );
+            let mut again = Session::new(pods());
+            again.handle(&pkt("04000400 0900 0d 02000000"));
+            let snap = again.snapshot();
+            assert_eq!(snap["settings"]["ear_detection"], false);
+            assert_eq!(snap["settings"]["mic_mode"], "left");
+            assert_eq!(snap["settings"]["in_case_tone"], true);
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
+        });
+    }
+
+    #[test]
     fn snapshot_offers_unreported_settings() {
         with_state_dir(|_| {
             let mut s = Session::new(pods());
             assert_eq!(s.snapshot()["supported"], json!([]));
             s.handle(&pkt("04000400 0900 0d 03000000"));
             let snap = s.snapshot();
-            assert_eq!(snap["supported"], json!(["allow_off", "listening_cycle", "listening_mode"]));
-            assert_eq!(snap["assumed"], json!(["allow_off", "listening_cycle"]));
+            assert_eq!(
+                snap["supported"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "listening_mode", "mic_mode"])
+            );
+            assert_eq!(
+                snap["assumed"],
+                json!(["allow_off", "ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
             assert_eq!(snap["settings"]["allow_off"], false);
             assert_eq!(snap["settings"]["listening_cycle"], json!(["transparency", "anc"]));
+            assert_eq!(snap["settings"]["ear_detection"], true);
+            assert_eq!(snap["settings"]["in_case_tone"], true);
+            assert_eq!(snap["settings"]["mic_mode"], "automatic");
             assert_eq!(snap["connected"], false);
             assert_eq!(snap["product"], "AirPods Pro 3");
             assert_eq!(snap["family"], "pro");
             assert_eq!(snap["name"], "Pods");
             s.handle(&pkt("04000400 0900 34 02000000"));
-            assert_eq!(s.snapshot()["assumed"], json!(["listening_cycle"]));
+            assert_eq!(
+                s.snapshot()["assumed"],
+                json!(["ear_detection", "in_case_tone", "listening_cycle", "mic_mode"])
+            );
+            // Reported values win over the assumed ones.
+            s.handle(&pkt("04000400 0900 0a 02000000"));
+            assert_eq!(s.snapshot()["settings"]["ear_detection"], false);
+            assert_eq!(s.snapshot()["assumed"], json!(["in_case_tone", "listening_cycle", "mic_mode"]));
             let keys: Vec<&String> = snap.keys().collect();
             assert_eq!(
                 keys,
