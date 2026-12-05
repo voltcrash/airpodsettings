@@ -169,7 +169,10 @@ impl Ctx {
                     continue;
                 }
                 let flags = p.flags().bits();
-                if entry.flags.insert(param.as_raw(), flags) == Some(flags) {
+                // The Profile flags flip when a switch starts, and a read then
+                // can still return the old profile; no flip follows when it
+                // completes. So re-read the profile on every device update.
+                if entry.flags.insert(param.as_raw(), flags) == Some(flags) && param != ParamType::Profile {
                     continue;
                 }
                 if p.flags().contains(ParamInfoFlags::READ) {
@@ -228,17 +231,24 @@ impl Ctx {
 
     fn node_info(&self, id: u32, info: &NodeInfoRef) {
         let mask = info.change_mask();
+        let mut device = None;
         {
             let mut graph = lock(&self.graph);
             let node = graph.nodes.entry(id).or_default();
             if mask.contains(NodeChangeMask::PROPS) {
                 if let Some(props) = info.props() {
                     node.props = dict(props);
+                    device = node.props.get("device.id").and_then(|d| d.parse::<u32>().ok());
                 }
             }
             if mask.contains(NodeChangeMask::STATE) || node.state.is_none() {
                 node.state = Some(node_state(&info.state()).to_string());
             }
+        }
+        // A Bluetooth device's nodes appear once a profile switch completes:
+        // read its profile again then (see device_info).
+        if let Some(device) = device.filter(|d| self.local.borrow().devices.contains_key(d)) {
+            self.enumerate(device, ParamType::Profile);
         }
         self.changed();
     }
@@ -527,6 +537,38 @@ mod tests {
             live["metadata"].as_object().unwrap().len()
         );
         assert_eq!(live, want);
+    }
+
+    /// Needs connected Bluetooth headphones: switches their profile back and
+    /// forth with wpctl and checks the mirrored current profile follows.
+    /// The switch flips the Profile flags once, before the device reports the
+    /// new profile, so a read on the flag change alone went stale.
+    #[test]
+    #[ignore]
+    fn live_profile_follows_switches() {
+        let (graph, _rx) = live_graph();
+        let pick = |kind: &str| {
+            let g = lock(&graph);
+            let (id, dev) = g.devices.iter().next().expect("no Bluetooth audio device connected");
+            let index = dev.enum_profiles.iter().find(|p| p.name == kind).expect("profile").index;
+            (*id, index, dev.profile.first().map(|p| p.name.clone()))
+        };
+        let (_, _, start) = pick("a2dp-sink");
+        let start = start.expect("current profile");
+        let other = if start == "a2dp-sink" { "headset-head-unit" } else { "a2dp-sink" };
+        for want in [other, start.as_str(), other, start.as_str()] {
+            let (dev, index, _) = pick(want);
+            crate::util::run("wpctl", &["set-profile", &dev.to_string(), &index.to_string()], Duration::from_secs(5))
+                .unwrap();
+            let t = std::time::Instant::now();
+            while pick(want).2.as_deref() != Some(want) {
+                assert!(t.elapsed() < Duration::from_secs(5), "profile stuck at {:?}, want {want}", pick(want).2);
+                thread::sleep(Duration::from_millis(20));
+            }
+            println!("{want} after {:?}", t.elapsed());
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(pick(want).2.as_deref(), Some(want), "profile changed back on its own");
+        }
     }
 
     #[test]
