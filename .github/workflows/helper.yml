@@ -106,6 +106,23 @@ jobs:
           ldd "airpodsd-${{ matrix.arch }}"
           ./source-hash.sh > source-sha256
 
+      - name: Committed binaries
+        # The plugin ships airpods-control/bin/airpodsd-<arch>. Fail when they
+        # were built from other source, and check this CPU's one runs here
+        # (22.04: the oldest glibc and PipeWire we build for).
+        run: |
+          want=$(./source-hash.sh)
+          got=$(cat ../airpods-control/bin/airpodsd.source-sha256)
+          if [ "$want" != "$got" ]; then
+            echo "::error::airpods-control/bin holds helpers built from other source; push, then run airpodsd/update-binaries.sh"
+            exit 1
+          fi
+          ../airpods-control/bin/airpodsd help | head -1
+          export XDG_RUNTIME_DIR="$(mktemp -d)" XDG_STATE_HOME="$(mktemp -d)"
+          timeout 3 ../airpods-control/bin/airpodsd daemon > lines.jsonl || true
+          cat lines.jsonl
+          grep -q '"type":"state"' lines.jsonl
+
       - uses: actions/upload-artifact@v4
         with:
           name: airpodsd-${{ matrix.arch }}
