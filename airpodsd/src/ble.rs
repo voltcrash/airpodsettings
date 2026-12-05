@@ -282,6 +282,10 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
         match want {
             Some(address) if Instant::now() >= next_start => {
                 next_start = Instant::now() + RETRY;
+                // Stopping starts over once a scan is wanted again; the
+                // starts pace any stops of other adapters.
+                stop_tries = 0;
+                next_stop = Instant::now();
                 match adapter_for(&conn, &address) {
                     Ok(adapter) => {
                         stop_others(&conn, &mut started, Some(&adapter));
@@ -295,7 +299,6 @@ fn run(scan: &Shared, wake: &Arc<OwnedFd>) -> Result<(), dbus::Error> {
                                     announced = true;
                                 }
                                 next_start = Instant::now() + RESCAN;
-                                stop_tries = 0;
                             }
                             Err(e) => log!(
                                 "could not scan for the AirPods' broadcasts: {}",
