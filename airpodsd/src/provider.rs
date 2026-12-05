@@ -183,44 +183,52 @@ fn run(want: &Shared) -> Result<(), dbus::Error> {
         }),
     );
 
-    // Whether BlueZ took our provider (on the current object's adapter), the
-    // AirPods last registered for, and when to register again.
+    // Whether the last registration went through (for the log), the AirPods
+    // last registered for, and when to register again.
     let mut registered = false;
     let mut tried_for: Option<String> = None;
     let mut next_try = Instant::now();
     let mut last_error = String::new();
-    let unregister = |p: &Published, registered: &mut bool| {
-        if std::mem::take(registered) {
-            let _ = manager(&conn, &p.adapter, "UnregisterBatteryProvider");
-        }
+    // Leaving an object: unregister even when the registration seemed to
+    // fail, since BlueZ may have taken it after the call timed out. BlueZ
+    // just refuses if it doesn't know us.
+    let leave = |p: &Published| {
+        let _ = manager(&conn, &p.adapter, "UnregisterBatteryProvider");
+        *lock(&current) = None;
     };
     loop {
         let wanted = lock(want).clone();
-        let published = lock(&current).clone();
+        let mut published = lock(&current).clone();
         match wanted {
             None => {
                 if let Some(p) = published {
-                    unregister(&p, &mut registered);
-                    *lock(&current) = None;
+                    leave(&p);
+                    registered = false;
                 }
                 tried_for = None;
             }
             Some((address, level)) => {
+                // Other AirPods: drop the old ones' battery first, whether or
+                // not the new ones can be found.
+                if let Some(p) = published.take_if(|p| p.address != address) {
+                    leave(&p);
+                    registered = false;
+                }
                 // A new level goes out at once.
-                if let Some(p) = published.as_ref().filter(|p| p.address == address && p.level != level) {
+                if let Some(p) = published.as_ref().filter(|p| p.level != level) {
                     let p = Published { level, ..p.clone() };
                     *lock(&current) = Some(p.clone());
                     let _ = conn.send(level_changed(&p));
                 }
-                // Other AirPods register at once; the same ones on a refresh,
+                // New AirPods register at once; the same ones on a refresh,
                 // or a retry after a failure.
                 if tried_for.as_deref() != Some(address.as_str()) || Instant::now() >= next_try {
                     tried_for = Some(address.clone());
                     next_try = Instant::now() + RETRY;
                     let result = locate(&conn, &address).and_then(|(device, adapter)| {
-                        // Gone elsewhere (other AirPods, another adapter): leave the old one.
-                        if let Some(old) = published.as_ref().filter(|p| p.address != address || p.device != device) {
-                            unregister(old, &mut registered);
+                        // Moved to another adapter: leave the old one.
+                        if let Some(old) = published.as_ref().filter(|p| p.device != device) {
+                            leave(old);
                         }
                         // Our objects first: BlueZ reads them as soon as we register.
                         let p = Published { adapter, device, address: address.clone(), level };
